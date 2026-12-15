@@ -3,7 +3,8 @@
 A [HubDeck](https://github.com/Przemotar/hubdeck) plugin that puts the game you are playing on the
 deck, from [MangoHud](https://github.com/flightlessmango/MangoHud)'s log on Linux: its FPS, frame
 time, CPU power and GPU power on a key or on the round dial, and a press that starts or stops
-MangoHud's logging. The dial can also show the clock and the weather.
+MangoHud's logging. The dial can also show the clock and the weather, and a picture, GIF or video
+of yours behind the game and the clock.
 
 ## Contents
 
@@ -28,7 +29,8 @@ MangoHud's logging. The dial can also show the clock and the weather.
   logging.
 - **Game dial** (the dial) shows the game's value on the round screen, with a ring, the game's
   name and a dot for each value you turn through. Turn for the next value, press to start or stop
-  the logging. It can show the clock or the weather instead.
+  the logging. It can show the clock or the weather instead, and a picture, GIF or video of yours
+  behind the game and the clock.
 
 The plugin reads the log file MangoHud writes while it logs. It does not touch the game, and it
 never changes or deletes MangoHud's logs.
@@ -44,6 +46,8 @@ never changes or deletes MangoHud's logs.
   HubDeck's udev rule (`70-masterhub.rules`, the one its own hotkeys and scrolling need) gives
   the access. Without them the dial says it can't scroll.
 - **systemd's `busctl`**, only for the dial's play / pause. Fedora and most distributions have it.
+- **ffmpeg**, only for a video as the dial's background picture. Without it everything else
+  works, and the dial says that a video needs it.
 - **Internet access**, only for the dial's weather.
 
 ## Setting up MangoHud
@@ -136,9 +140,13 @@ Put **Game dial** on the dial. It draws the whole round screen.
 
 - **Game stats**: one of the game's values in big numbers, what it is under it, the game's name at
   the top, and a ring that fills up to the value you set for it. A dot for each value that turning
-  goes through shows which one this is. While no game is logging it says "No game logging".
+  goes through shows which one this is. While no game is logging it says "No game logging", over
+  the background picture if there is one.
 - **Clock**: the time and the date, with a thin ring counting the seconds.
 - **Weather**: as HubDeck's own weather: a moving sky, the temperature and the place.
+
+The game and clock faces can have a picture, GIF or video of yours behind them (see
+[Background picture](#background-picture)). The weather keeps its own sky.
 
 ### Turning and pressing
 
@@ -183,7 +191,72 @@ plugin runs and never moves the pointer or clicks.
 | **Colour** | The ring and the highlights in purple, blue, teal, green, amber, orange, red, pink or white. |
 | **Colour intensity** | Pastel, light, vivid, bold or deep. White is the same at every intensity. Small coloured words stay a little lighter where the colour picked would be too dim to read. |
 | **Background** | Dark purple, black, graphite, navy, forest green or wine red. The weather's skies keep their own colours. |
-| **Motion** | The sky moves and the clock's ring counts seconds, or still pictures, which are sent to HubDeck far less often. |
+| **Background picture: the file's full path (game and clock faces)** | A PNG, JPEG, GIF or WebP, or a video (MP4, MOV, WebM, MKV); blank for none. See [Background picture](#background-picture). |
+| **Picture: darken** | Not at all, a little, medium (the default) or a lot, so the value and the clock read on it. A bright picture needs more. |
+| **Picture: turning the dial** | Does its usual job (the default), or zooms the picture, moves it left and right, or moves it up and down: to set the picture up. See below. |
+| **Motion** | The sky moves, the clock's ring counts seconds and a GIF or video background plays; or still pictures, which are sent to HubDeck far less often. |
+
+### Background picture
+
+The game and clock faces can have a picture of yours behind them. The weather face and the volume
+ring keep their own backgrounds.
+
+- **Background picture**: the full path of a PNG, JPEG, GIF or WebP file, or of a video (MP4,
+  MOV, WebM, MKV). A PNG or JPEG can be a photo straight from a camera or phone, up to 25 MB and
+  40 million pixels: the plugin shrinks it itself, and stands a photo upright that the phone
+  stored on its side. A GIF that moves plays (see below): up to 25 MB and 8 million pixels. A
+  video plays too (see below), whatever its size, if the computer has ffmpeg. A WebP is not
+  shrunk: at most 500 KB and about 4 million pixels (2560 x 1440 still goes). Type or paste the
+  path, e.g. `/home/you/Pictures/dial.jpg` or `~/Pictures/dial.jpg`. In Dolphin, select the file
+  and press Ctrl+Alt+C (Copy Location), then paste. Whatever its shape, the picture fills the
+  round screen, with what doesn't fit cut off evenly. A file that can't be used is said on the
+  dial for a few seconds and in HubDeck's log, and the plain background stays.
+- **Picture: darken**: not at all, a little, medium or a lot, so the value, the clock and the
+  words read on it. A bright picture needs more.
+- **Picture: turning the dial**: to place the picture, set this to *Zooms the picture*, *Moves
+  the picture left and right* or *Moves the picture up and down*, and turn the dial on the game
+  or clock face. The picture shows as it sits, not darkened, with the zoom (100% to 400%) or how
+  far it was moved. A picture that only just fills the screen one way has nowhere to move that
+  way until it is zoomed. Set it back to *Does its usual job* when the picture sits right. The
+  plugin remembers it for that file, in `pictures.json` in the plugin's folder.
+
+While no game is logging, the game face says "No game logging" over the picture, so the face
+keeps its picture when a game starts or stops.
+
+The plugin reads a PNG or JPEG once, on the side, which takes up to a second or two for a very
+big photo; the plain background shows until then. It keeps a small copy and sends HubDeck only
+the 240 x 240 square the dial shows, cut again when you zoom or move the picture. So a big photo
+is no more work for HubDeck than a small one, and it stays sharp zoomed all the way in.
+
+A WebP goes into every picture sent to HubDeck as the file it is, and HubDeck unpacks it again
+for each one. If HubDeck feels slower with a WebP, save it as a PNG or JPEG, or set Motion to
+still pictures.
+
+A GIF that moves plays behind the game and clock faces, round and round, whatever the file says
+about stopping. Each picture comes when the file says and a round takes as long as in the file.
+The dial is sent a new picture ten times a second at most, so a GIF with more pictures than that
+has some left out: one of 25 a second shows every third. (A round shorter than 0.2 seconds takes
+0.2.) Of a GIF longer than 20 seconds, the first 20 play. The plugin reads the file once, on the
+side, into the squares the dial shows; after you zoom or move it, the first picture stands still
+for a second or two while they are cut again. The game's value over it still changes about once
+a second, drawn over the next picture. With Motion set to still pictures, the first picture
+stays, and the dial is sent a new picture only when the value changes.
+
+**A moving picture is more work for HubDeck than a still one:** while a GIF or video plays, HubDeck
+draws up to ten pictures a second on the dial, on the same computer as your game, for as long as
+the dial shows it. With Motion set to still pictures it doesn't: the game face is then sent a new
+picture only when its value changes, once a second at most. If your game loses frames with a
+moving picture, set Motion to still pictures.
+
+A video (MP4, MOV, WebM or MKV) plays the same way: its first 20 seconds, ten pictures a second,
+round and round, without its sound. That is up to 200 pictures in a round. The plugin does not
+read the video itself: it runs ffmpeg, which the computer must have, when the file is set or
+changed, and again after you zoom or move the picture. ffmpeg makes the video's first picture
+and the dial's 240 x 240 squares, as small JPEG files, and ends; nothing of it runs while the
+video plays. It is started with no shell, reads that one file and nothing the file may point
+to, unpacks the video on one thread at low priority, and is stopped if it takes more than 30
+seconds, or when the plugin ends. A video filmed with the phone upright stands upright. If
+ffmpeg is missing or can't read the file, the dial says so.
 
 ## Limits
 
@@ -202,8 +275,24 @@ plugin runs and never moves the pointer or clicks.
   newest are looked into, so other spreadsheets in your home folder don't slow it down.
 - **There is no city search in the settings.** HubDeck's own weather has a search button there; a
   plugin can't add one, so places are picked on the dial.
-- Not in this version yet: a picture, GIF or video behind the dial's faces, and phone
-  notifications on the dial.
+- **The background picture is named by its path, not picked.** HubDeck (0.2.5) gives a plugin
+  no setting that opens a file chooser for a picture.
+- **A WebP stored sideways shows sideways.** Phones often store a photo turned, with a note to
+  show it upright. The plugin follows that note for a JPEG or PNG; a WebP goes to HubDeck as it
+  is, and HubDeck's renderer does not read the note.
+- **A WebP background is not shrunk.** The file goes to HubDeck as it is, which is why it has a
+  small size limit. An animated WebP is not taken: save it as a GIF.
+- **A video plays its first 20 seconds, without sound,** at ten pictures a second, and needs
+  ffmpeg on the computer.
+- **A HEIC or AVIF photo is not taken.** Save it as a JPEG or PNG.
+- **A JPEG in CMYK colours is not shown.** Those come from print work, not from cameras;
+  neither the plugin nor HubDeck's renderer reads them, and the dial says so. Save the picture
+  as RGB.
+- **A few rare kinds of JPEG are not read by the plugin**: 12 bits, arithmetic coding and
+  lossless JPEG. Such a file goes to HubDeck as it is when it is small enough for that (500 KB,
+  4 million pixels), and HubDeck may draw it wrong; a bigger one is refused. Save it as an
+  ordinary JPEG or a PNG.
+- Not in this version yet: phone notifications on the dial.
 
 ## If something doesn't work
 
@@ -251,10 +340,12 @@ plugin runs and never moves the pointer or clicks.
 
    No restart is needed: the plugin notices the file within a few seconds, and `debug.log` then
    starts with a line "debug log switched on" and the plugin's version. The log records what
-   HubDeck sent and what the plugin did with it: events, the settings' choices and counts, never
-   folders, cities or game names. While it is on it also notes, every ten minutes, how much memory
-   and processor the plugin and HubDeck take. Delete the file to turn it off. (`debug.log` is
-   emptied when it passes 1 MB.)
+   HubDeck sent and what the plugin did with it: events, the settings' choices and counts, and
+   what became of the background picture (its size, or why it isn't shown), never folders,
+   cities, game names or the picture's path. While it is on it also notes, when it starts and
+   every ten minutes, how much memory and processor the plugin and HubDeck take, how many
+   pictures were sent to HubDeck, and whether a moving picture is playing: the lines with
+   `memory:`. Delete the file to turn it off. (`debug.log` is emptied when it passes 1 MB.)
 
 Please include that log when you open an issue.
 
@@ -297,6 +388,33 @@ Set MangoHud up as above, with `output_folder=~/mangologs`, `log_interval=100` a
     clock and to the weather (after you type a city). Set it to Computer volume and turn: the
     volume ring shows and the computer's volume changes. Collect `wpctl get-volume @DEFAULT_AUDIO_SINK@`
     if it doesn't.
+11. **A still picture.** Set **Background picture** to a photo of yours, e.g. `~/Pictures/dial.jpg`,
+    and **Motion** to still pictures. Within a second or two the photo fills the round screen
+    behind the game face, darkened, with the game's value over it; the clock face has it too, the
+    weather face not. Try each **Picture: darken**. Quit the game: "No game logging" shows over
+    the photo. If the dial says the file can't be used, or the plain background stays, collect the
+    debug log's lines with `background picture`.
+12. **A GIF.** Set **Background picture** to a GIF that moves and **Motion** to the moving one: it
+    plays behind the game face as fast as it does in a browser, and the game's value over it still
+    changes about once a second. Set **Motion** to still pictures: its first picture stays.
+13. **Zooming and moving.** Set **Picture: turning the dial** to *Zooms the picture* and turn the
+    dial on the game face: the picture shows brighter, with "Zoom 105%", "Zoom 110%" and so on,
+    and the game face comes back over it a moment after the last turn. Do the same with *Moves the
+    picture left and right* and *up and down*, and on the clock face. Set it back to *Does its usual
+    job*: turning goes through the values again. Restart HubDeck: the picture sits where you put
+    it. If it doesn't, collect `cat ~/.local/share/dev.hubdeck.app/plugins/io.github.catjak.mangohud/pictures.json`.
+14. **The game's FPS with a moving picture.** A GIF or video that plays makes HubDeck draw up to
+    ten pictures a second on the dial while the game runs, on the same computer as the game;
+    *Still pictures* avoids it. Turn on the debug log, play for ten minutes in one place in the game
+    with a GIF playing behind the game face, and note the FPS MangoHud shows; then set **Motion** to
+    still pictures and do the same. If the FPS differ, or HubDeck feels slow, collect the debug
+    log's `memory:` lines (`grep memory: debug.log` in the plugin's folder) and the FPS you saw
+    each time.
+15. **A video**, if the computer has ffmpeg: set **Background picture** to a short MP4. Its first
+    picture shows within a few seconds, then it plays, round and round. Without ffmpeg, the dial
+    says "The picture is a video; ffmpeg is needed to play it". If it says ffmpeg can't read the
+    file or it took too long, collect the debug log's lines with `background picture` and
+    `ffmpeg -i` of the file.
 
 ## How it works
 
@@ -306,7 +424,19 @@ its controls is on screen it reads, once a second, the newest MangoHud log in ea
 controls name, once per folder however many controls show it; with none on screen it reads no logs
 and draws nothing (it only looks for the debug log's file every few seconds).
 A dial whose face moves (the sky, the clock's seconds) is drawn again five times a second while it
-shows that face.
+shows that face. A GIF or video behind a face has a timer of its own, which sends the dial the next
+picture when it is due, ten a second at most; the game's value and the clock are drawn over the
+next picture rather than as a picture of their own. With no dial on screen that timer stops too.
+
+`picture.js` reads a background picture's kind and size from the file's first bytes. A PNG or JPEG
+is read into pixels by `png.js` and `jpeg.js` (the plugin's own readers: Node's zlib and nothing
+else), made smaller by `shrink.js`, and the square the dial shows goes into the dial's SVG as a
+small PNG; `picture-worker.js` does the reading on a thread of its own, one file at a time. A GIF
+is read by `gif.js`, also the plugin's own; one that moves becomes the dial's squares on that
+thread, each with how long the file shows it. A video is not read by the plugin: `video.js` runs
+ffmpeg on it, for its first picture and for the dial's squares as JPEG files, and they play as a
+GIF's do. A WebP goes into the SVG as the file it is, and HubDeck's renderer draws it. How each
+picture was zoomed and moved is remembered in `pictures.json` in the plugin's folder.
 
 `mangohud.js` reads the logs. Of the CSV files in the folder that are not summaries, newest first,
 it takes the first whose start has MangoHud's header, finds the header by its names (so the lines
@@ -334,8 +464,11 @@ coordinates of the place picked are sent to it, nothing else. The places picked 
 socket on real abstract sockets. `test/e2e.mjs` runs the plugin against a fake HubDeck (a
 WebSocket server), a fake Open-Meteo and a fake MangoHud: a game that writes a log ten rows a
 second into a folder and listens on a real control socket. Stand-ins for `wpctl` and `busctl` are
-in `test/bin`. The tests need Python 3 (for scrolling) and no MangoHud running on the computer:
-they would press it, so they stop and say so if one is.
+in `test/bin`, and an `ffmpeg` that runs the computer's own but never ends for a video named to
+be slow. The background pictures are made by the tests themselves; the videos with the computer's
+ffmpeg, and without one the steps that play a video are skipped. The tests need Python 3 (for
+scrolling) and no MangoHud running on the computer: they would press it, so they stop and say so
+if one is.
 
 ```bash
 npm install
@@ -347,8 +480,9 @@ npm test
 
 ## Credits
 
-The dial's drawing, the font metrics, scrolling, the weather and the clock come from the same
-author's HubDeck plugin for KDE Connect,
+The dial's drawing, the font metrics, scrolling, the weather, the clock and the background
+picture (the PNG, JPEG and GIF readers, the shrinking and the video through ffmpeg) come from the
+same author's HubDeck plugin for KDE Connect,
 [hubdeck-kdeconnect](https://github.com/CatJak/hubdeck-kdeconnect).
 
 ## License

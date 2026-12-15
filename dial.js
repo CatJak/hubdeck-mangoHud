@@ -1,7 +1,7 @@
 // Drawing the round dial screen (240 x 240): the clock, weather, game value and phone faces, a
 // message, a call, the place picker, and a value ring while something is turned. Pure functions:
 // data in, an SVG data URI out.
-// The clock and phone faces can have a picture behind them: it goes into the SVG as a file
+// The clock, phone and game faces can have a picture behind them: it goes into the SVG as a file
 // (HubDeck's renderer, resvg, draws a picture held inside a plugin's SVG), either the square the
 // dial shows, cut out by the plugin, or a whole file as it is, which HubDeck then fits.
 //
@@ -75,8 +75,8 @@ let RED_DIAL = false;
 let { top: BG_TOP, bottom: BG_BOTTOM, track: TRACK, faint: TRACK_FAINT, muted: MUTED } = BACKGROUNDS.purple;
 /** How much the background picture is darkened (0 to 1), so the face's words read on it. */
 const DARKEN = { none: 0, light: 0.3, medium: 0.5, strong: 0.7 };
-// the picture behind the clock and phone faces, if any ({ id, mime, data, width, height, fitted, zoom,
-// x, y }), and how much it is darkened
+// the picture behind the clock, phone and game faces, if any ({ id, mime, data, width, height, fitted,
+// zoom, x, y }), and how much it is darkened
 let PICTURE = null;
 let DARK = DARKEN.medium;
 
@@ -93,7 +93,7 @@ function contrast(a, b) {
 /**
  * Draw what follows as this dial's settings ask: its font, colour, intensity and background.
  * Anything unknown is the dial's own look. `picture`: the file picked as the background of the
- * clock and phone faces, as picture.js read it, with how it was zoomed and moved.
+ * clock, phone and game faces, as picture.js read it, with how it was zoomed and moved.
  */
 function look(settings, picture = null) {
   use(settings?.font);
@@ -461,10 +461,12 @@ function status(s, { waiting = 0 } = {}) {
 /**
  * One value of the game that MangoHud logs, laid out as the phone face is: s = { live, program,
  * text (the number, e.g. "144"), label (what it is, e.g. "FPS"), fill (0..1, how full the ring
- * is) }. `index` of `count`: which of the values turning goes through is shown, as dots.
+ * is) }. `index` of `count`: which of the values turning goes through is shown, as dots. With no
+ * game logging it says so, over the background picture as the phone face says "Not connected":
+ * the face keeps its picture when a game starts or stops.
  */
 function stat(s, { index = 0, count = 1 } = {}) {
-  if (!s?.live) return notice("No game logging");
+  if (!s?.live) return notice("No game logging", "", backdrop());
   let body = ring(Number.isFinite(s.fill) ? s.fill : 0);
   body += line(72, 15, quiet(), s.program, { min: 12, margin: 34 });
   body += line(142, 56, FG, clean(s.text) || "–", { min: 28, margin: 30 });
@@ -536,12 +538,15 @@ function value(v, caption, { muted = false } = {}) {
   return svg(ring(muted ? 0 : v, { wide: 12 }) + middle + line(C + 62, 18, MUTED, caption, { min: 13, margin: 20 }));
 }
 
-/** A short message in the middle, e.g. "No messages"; `title` over it in bigger letters. */
-function notice(s, title = "") {
-  if (title) return svg(line(108, 17, MUTED, title) + line(142, 26, FG, s, { min: 16, margin: 16 }));
+/**
+ * A short message in the middle, e.g. "No messages"; `title` over it in bigger letters. `behind`:
+ * the background picture, as svg() takes it.
+ */
+function notice(s, title = "", behind = null) {
+  if (title) return svg(line(108, 17, MUTED, title) + line(142, 26, FG, s, { min: 16, margin: 16 }), undefined, behind);
   const rows = wrap(s, C - 18, 19, 3, 25, 22); // about where it will be, to count the lines
   const y = C + 7 - ((rows.length - 1) * 25) / 2;
-  return svg(paragraph(s, y, 19, FG, 3, 25, 22));
+  return svg(paragraph(s, y, 19, FG, 3, 25, 22), undefined, behind);
 }
 
 module.exports = { use, look, FAMILIES, COLORS, INTENSITIES, BACKGROUNDS, DARKEN, frame, framing, clock, scene, weatherNote, places, status, stat, message, call, value, notice, skyWord, age, clean, cut, room };

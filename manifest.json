@@ -1,7 +1,7 @@
 {
   "id": "io.github.catjak.mangohud",
   "name": "MangoHud",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "command": "node plugin.js",
   "permissions": [
     "files",
@@ -559,6 +559,63 @@
           ]
         },
         {
+          "key": "picture",
+          "label": "Background picture: the file's full path (game and clock faces)",
+          "type": "text",
+          "default": "",
+          "help": "Type or paste where the picture is, e.g. /home/you/Pictures/dial.jpg or ~/Pictures/dial.jpg; blank for none. In Dolphin, select the file and press Ctrl+Alt+C (Copy Location), then paste here. A PNG or JPEG can be a photo straight from a camera or phone (up to 25 MB): the plugin shrinks it and stands it upright. A GIF that moves plays, up to 20 seconds of it, round and round (up to 25 MB). A video (MP4, MOV, WebM, MKV) plays the same way, without sound, if the computer has ffmpeg. A WebP is not shrunk: up to 500 KB. If the file can't be used, the dial says why for a few seconds."
+        },
+        {
+          "key": "darken",
+          "label": "Picture: darken",
+          "type": "select",
+          "default": "medium",
+          "options": [
+            [
+              "none",
+              "Not at all"
+            ],
+            [
+              "light",
+              "A little"
+            ],
+            [
+              "medium",
+              "Medium"
+            ],
+            [
+              "strong",
+              "A lot"
+            ]
+          ],
+          "help": "Darker makes the clock and the words easier to read."
+        },
+        {
+          "key": "adjust",
+          "label": "Picture: turning the dial",
+          "type": "select",
+          "default": "off",
+          "options": [
+            [
+              "off",
+              "Does its usual job"
+            ],
+            [
+              "zoom",
+              "Zooms the picture"
+            ],
+            [
+              "x",
+              "Moves the picture left and right"
+            ],
+            [
+              "y",
+              "Moves the picture up and down"
+            ]
+          ],
+          "help": "To set the picture up: pick one, turn the dial on the game or clock face until the picture sits right, then set this back to the usual job. It is remembered for that picture."
+        },
+        {
           "key": "motion",
           "label": "Motion",
           "type": "select",
@@ -566,7 +623,7 @@
           "options": [
             [
               "yes",
-              "The sky moves, the clock's ring counts seconds"
+              "The sky moves, the clock's ring counts seconds, a GIF plays"
             ],
             [
               "no",

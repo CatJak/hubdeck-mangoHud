@@ -1,6 +1,6 @@
 // HubDeck plugin for MangoHud: a game's FPS, frame time, CPU power or GPU power on a deck key,
 // and the Game dial (see below), which shows them on the round screen with the clock and the
-// weather.
+// weather, over a picture, GIF or video of yours if you like.
 //
 // Reads the log MangoHud writes while it logs (mangohud.js), once a second while a control of the
 // plugin is on screen, and starts or stops the logging through MangoHud's control socket. Needs
@@ -10,16 +10,20 @@
 
 const { execFile } = require("node:child_process");
 const { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } = require("node:fs");
+const { readFile, stat } = require("node:fs/promises");
 const { homedir } = require("node:os");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
+const { Worker } = require("node:worker_threads");
 const draw = require("./dial.js");
 const mangohud = require("./mangohud.js");
+const pictures = require("./picture.js");
+const videos = require("./video.js");
 const scrolling = require("./scroll.js");
 
-process.on("exit", () => scrolling.stop()); // the scrolling helper does not outlive the plugin
+process.on("exit", () => (videos.stop(), scrolling.stop())); // an ffmpeg at work on a video does not outlive the plugin
 
-/** Where the picked weather places and the debug log are kept. */
+/** Where the picked weather places, the pictures' framing and the debug log are kept. */
 const STATE_DIR = process.env.MANGOHUD_STATE_DIR || __dirname;
 
 function run(program, args, timeout = 8000) {
@@ -135,12 +139,13 @@ async function press(context, { settings }) {
 // Turning goes through the game's values, or does another job (the volume, the faces, scrolling).
 // The weather face works like HubDeck's own weather: turning goes through the next hours, a press
 // shows today, tomorrow and three days. A press starts or stops MangoHud's logging, or does
-// another job.
+// another job. The game and clock faces can have a picture, GIF or video behind them (see the
+// dial's background picture, below).
 
 const FACES = ["stat", "clock", "weather"];
 /** How often a dial whose face moves is looked at again: the weather's sky moves at this pace. */
 const DIAL_EVERY = 200;
-/** context -> { face, value, overlay: { uri, until }, view, pick } */
+/** context -> { face, value, overlay: { uri, until }, view, pick, framing: { what, until } } */
 const dials = new Map();
 /** context -> the picture last sent */
 const dialShown = new Map();
@@ -150,7 +155,7 @@ const FULL = { fps: ["fpsmax", 144], frametime: ["frametimemax", 33], cpu_power:
 function dialOf(context, settings) {
   if (!dials.has(context)) {
     const face = FACES.indexOf(settings?.face ?? "stat");
-    dials.set(context, { face: face < 0 ? 0 : face, value: valueOf(settings), overlay: null, view: { hour: 0, mode: 0 }, pick: 0 });
+    dials.set(context, { face: face < 0 ? 0 : face, value: valueOf(settings), overlay: null, view: { hour: 0, mode: 0 }, pick: 0, framing: null });
   }
   return dials.get(context);
 }
@@ -195,6 +200,8 @@ function dialPicture(context, { settings }) {
   const now = Date.now();
   if (d.overlay && d.overlay.until > now) return d.overlay.uri;
   dress(settings);
+  // the picture being zoomed or moved: shown as it sits, for a moment after the last turn
+  if (d.framing && d.framing.until > now && FACES[d.face] !== "weather") return draw.framing(d.framing.what);
   switch (FACES[d.face]) {
     case "weather": {
       const w = weatherFor(settings);
@@ -261,6 +268,12 @@ async function dialTurned(context, { settings }, ticks) {
       d.view = { mode: 0, hour: Math.min(Math.max(0, d.view.hour + ticks), Math.max(0, (w.hours?.length ?? 1) - 1)) };
       return renderDial(context);
     }
+  }
+  // the picture is being set up: turning zooms or moves it, on the faces that show it; the dial
+  // is looked at more often meanwhile, as a face that moves is
+  if (ADJUSTS.includes(settings?.adjust) && FACES[d.face] !== "weather") {
+    adjustPicture(context, d, settings, ticks);
+    return lookAgain();
   }
   switch (settings?.turn ?? "values") {
     case "values":
@@ -419,9 +432,313 @@ async function playPause(context) {
   await run("busctl", ["--user", "call", chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlayPause"]);
 }
 
-/** Draw what follows as this dial's settings ask. */
+// ---------- the dial's background picture ----------
+//
+// A file named in the dial's settings by its path, behind the game and clock faces. (HubDeck
+// 0.2.5 gives a plugin no setting that picks a file; its "target" one is made for apps.) It is only ever read:
+// looked at again every couple of seconds, read again when it changed, never when it is too big.
+// A PNG or JPEG is read into pixels and shrunk on a thread of its own (picture-worker.js), and
+// the square the dial shows is cut out of that here, as a small PNG, each time the picture is
+// zoomed or moved. A WebP goes to HubDeck as it is. A GIF that moves is read on that thread into
+// the dial's squares, each with how long the file shows it; a timer of its own (playMoving) puts
+// the next one on the dial when it is due. It is read again once it was zoomed or moved; until
+// then its first picture stands still, as any still picture would. A video (video.js) is played
+// the same way: ffmpeg is run on it once and ends, and what it made of the video's first seconds
+// goes round as a GIF's pictures do.
+// How each picture was zoomed and moved with the dial is remembered in pictures.json.
+
+const PICTURES_FILE = path.join(STATE_DIR, "pictures.json");
+const PICTURES_KEPT = 50;
+const PICTURE_LOOK_EVERY = 2000;
+/** A file that takes longer than this to read is given up. */
+const PICTURE_READ_AT_MOST = 30_000;
+/** A moving picture is cut anew this long after the dial last zoomed or moved it. */
+const PICTURE_SETTLES = 1000;
+/** How many squares cut out of one picture are kept: the one shown, and the ones just before. */
+const CUTS_KEPT = 3;
+/** What the "Picture: turning the dial" setting can be, besides off. */
+const ADJUSTS = ["zoom", "x", "y"];
+const [ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, MOVE_STEP] = [100, 400, 5, 4];
+const within = (v, low, high) => Math.min(high, Math.max(low, v));
+/** file -> { zoom (per cent), x, y (-100..100) }: how the picture was zoomed and moved. */
+let framings = {};
+try {
+  const saved = JSON.parse(readFileSync(PICTURES_FILE, "utf8"));
+  for (const [file, f] of Object.entries(saved)) {
+    if ([f?.zoom, f?.x, f?.y].every(Number.isFinite)) framings[file] = { zoom: within(Math.round(f.zoom), ZOOM_MIN, ZOOM_MAX), x: within(Math.round(f.x), -100, 100), y: within(Math.round(f.y), -100, 100) };
+  }
+} catch {
+  // none set up yet
+}
+/**
+ * file -> { at, mtime, size, picture, why, loading, turned }: the files looked at, and why one is
+ * not shown; `turned`: when the dial last zoomed or moved it. `picture`: { id, mime, data, width,
+ * height } to go as it is, or { pixels, width, height, cuts } for one that was shrunk: its pixels,
+ * and the squares cut out of it for the dial. A GIF that moves, or a video, has `moving` too: { key, frames,
+ * lasts, at, until }: the framing its squares were cut for, the squares in the order they show
+ * ({ id, mime, data }), how long each stays (ms), which one shows now and until when.
+ */
+const pictureFiles = new Map();
+let pictureSerial = 0;
+
+/** How a file's picture is zoomed and moved, as dial.js and picture.js take it. */
+function framingOf(file) {
+  const f = framings[file];
+  return { zoom: (f?.zoom ?? 100) / 100, x: f?.x ?? 0, y: f?.y ?? 0 };
+}
+const framingKey = (framing) => `${framing.zoom} ${framing.x} ${framing.y}`;
+
+/** A moving picture that was zoomed or moved since its squares were cut, and then left alone a moment. */
+function toCutAnew(file, entry) {
+  const moving = entry.picture?.moving;
+  return !!moving && moving.key !== framingKey(framingOf(file)) && Date.now() - (entry.turned ?? 0) >= PICTURE_SETTLES;
+}
+
+/** The file the dial's settings name: a path as typed or pasted (quotes around it or not), a file:// address, or ~/... */
+function pictureFile(settings) {
+  let file = String(settings?.picture ?? "").trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  if (file.startsWith("file://")) {
+    try {
+      file = fileURLToPath(file);
+    } catch {
+      // not an address of a file: said below, as any other name that is no full path
+    }
+  }
+  if (file === "~" || file.startsWith("~/")) file = path.join(homedir(), file.slice(1));
+  return file;
+}
+
+/** The dial's background picture with its framing, or null: none picked, not read yet, or not usable. */
+function pictureOf(settings) {
+  const file = pictureFile(settings);
+  if (!file) return null;
+  let entry = pictureFiles.get(file);
+  if (!entry) {
+    entry = { at: 0, mtime: -1, size: -1, picture: null, why: "", loading: false };
+    pictureFiles.set(file, entry);
+    if (pictureFiles.size > 8) pictureFiles.delete(pictureFiles.keys().next().value);
+  }
+  if (!entry.loading && (Date.now() - entry.at >= PICTURE_LOOK_EVERY || toCutAnew(file, entry))) {
+    lookAtPicture(file, entry).catch((e) => {
+      entry.loading = false;
+      logOnce(`the dial's background picture: ${e.message}`);
+    });
+  }
+  if (!entry.picture) return null;
+  const framing = framingOf(file);
+  const { pixels, width, height, moving } = entry.picture;
+  if (moving && moving.key === framingKey(framing)) {
+    // with motion off, the first picture stays
+    return { ...moving.frames[moves(settings) ? moving.at : 0], width, height, ...framing, fitted: true };
+  }
+  return pixels ? { ...dialCut(entry.picture, framing), width, height, ...framing, fitted: true } : { ...entry.picture, ...framing };
+}
+
+/** The square of a shrunk picture that the dial shows when it is zoomed and moved so: { id, mime, data }. */
+function dialCut(picture, framing) {
+  const key = framingKey(framing);
+  let cut = picture.cuts.get(key);
+  if (!cut) {
+    cut = { id: ++pictureSerial, mime: "image/png", data: pictures.dialCut(picture.pixels, pictures.seen(picture.width, picture.height, framing)).toString("base64") };
+    if (picture.cuts.size >= CUTS_KEPT) picture.cuts.delete(picture.cuts.keys().next().value);
+    picture.cuts.set(key, cut);
+  }
+  return cut;
+}
+
+/** The timer that waits for the next picture of a moving one to be due; null when none is waited for. */
+let movingTimer = null;
+
+/**
+ * Moves a moving picture on to what shows at `now`; true when that is another one than before.
+ * Pictures that were due while the plugin was busy are left out, so a round keeps its length;
+ * after a long halt (the computer slept) it goes on from where it stood.
+ */
+function moveOn(moving, now) {
+  if (!moving.until) {
+    moving.until = now + moving.lasts[moving.at]; // just read: its first picture's time starts
+    return false;
+  }
+  if (now < moving.until) return false;
+  for (let i = 0; i < moving.frames.length && now >= moving.until; i++) {
+    moving.at = (moving.at + 1) % moving.frames.length;
+    moving.until += moving.lasts[moving.at];
+  }
+  if (now >= moving.until) moving.until = now + moving.lasts[moving.at];
+  return true;
+}
+
+/**
+ * The moving pictures' own clock: puts the picture that is due on each dial that shows one and
+ * has motion on, and waits for the next. With no such dial it stops; the dial's regular look
+ * starts it again.
+ */
+function playMoving() {
+  clearTimeout(movingTimer);
+  movingTimer = null;
+  const now = Date.now();
+  const moved = new Map(); // a moving picture -> did it change (two dials may show the same file)
+  let next = Infinity;
+  for (const [context, control] of controls) {
+    if (control.action !== "dial" || !moves(control.settings)) continue;
+    const moving = pictureFiles.get(pictureFile(control.settings))?.picture?.moving;
+    if (!moving) continue;
+    if (!moved.has(moving)) moved.set(moving, moveOn(moving, now));
+    if (moved.get(moving)) renderDial(context);
+    next = Math.min(next, moving.until);
+  }
+  if (next < Infinity) movingTimer = setTimeout(playMoving, Math.max(1, next - Date.now()));
+}
+
+/** One file is read at a time: the next waits for this. */
+let pictureQueue = Promise.resolve();
+
+/**
+ * Reads a picture file on a thread of its own: { pixels } (shrunk; with { moving } for a GIF that
+ * moves, cut for `framing`), { picture } (as it is) or { why }, as picture.js's load() gives
+ * them. Rejects when the file can't be read (the error then has `file` set) or when there is no
+ * thread to read it on.
+ */
+function loadPicture(file, framing) {
+  const job = pictureQueue.then(
+    () =>
+      new Promise((resolve, reject) => {
+        const worker = new Worker(path.join(__dirname, "picture-worker.js"), { workerData: { file, framing } });
+        const timer = setTimeout(() => {
+          worker.terminate();
+          resolve({ why: "took too long to read" });
+        }, PICTURE_READ_AT_MOST);
+        const end = (settle, with_) => {
+          clearTimeout(timer);
+          settle(with_);
+        };
+        worker.once("message", (m) => (m?.failed ? end(reject, Object.assign(new Error(m.failed.message), { code: m.failed.code, file: true })) : end(resolve, m)));
+        worker.once("error", (e) => end(reject, e));
+        worker.once("exit", () => end(reject, new Error("the picture's reader stopped"))); // after an answer this changes nothing
+      }),
+  );
+  pictureQueue = job.catch(() => {});
+  return job;
+}
+
+/** The same for a video, which ffmpeg reads: one at a time too, in its turn among the pictures. */
+function loadVideo(file, reader, framing, shown) {
+  const job = pictureQueue.then(() => videos.load(file, reader, framing, shown));
+  pictureQueue = job.catch(() => {});
+  return job;
+}
+
+/** Draw what follows as this dial's settings ask, its background picture included. */
 function dress(settings) {
-  draw.look(settings);
+  draw.look(settings, pictureOf(settings));
+}
+
+/** Reads the file if it is new or has changed. The plugin goes on meanwhile: a slow disk holds nothing up. */
+async function lookAtPicture(file, entry) {
+  entry.loading = true;
+  let [picture, why, changed, note, video, remark] = [null, "", true, "", null, ""];
+  // a video's first picture shows while ffmpeg cuts its squares, which takes some seconds
+  const meanwhile = (pixels) => {
+    if (entry.picture) return; // what was there stays until the new one is whole
+    [entry.picture, entry.why] = [{ pixels, width: pixels.width, height: pixels.height, cuts: new Map(), id: ++pictureSerial }, ""];
+    for (const [context, control] of controls) if (control.action === "dial" && pictureFile(control.settings) === file) renderDial(context);
+  };
+  const began = Date.now();
+  try {
+    if (!path.isAbsolute(file)) why = "needs its full path";
+    else {
+      const s = await stat(file);
+      if (s.mtimeMs === entry.mtime && s.size === entry.size && !toCutAnew(file, entry)) changed = false;
+      else {
+        // a video may be any size: only its first seconds are read, and by ffmpeg
+        video = s.isFile() ? await videos.formatOf(file) : null;
+        if (!s.isFile()) why = "is not a file";
+        else if (!video && s.size > pictures.MAX_FILE) why = pictures.tooBig(s.size);
+        else {
+          let found;
+          const framing = framingOf(file);
+          try {
+            found = video ? await loadVideo(file, video, framing, meanwhile) : await loadPicture(file, framing);
+          } catch (e) {
+            if (e?.file) throw e; // the file can't be read: said below
+            // no thread to be had: as the file is, when it is small enough for that
+            logOnce(`the dial's background picture can't be shrunk here: ${e.message}`);
+            found = s.size > pictures.MAX_BYTES ? { why: pictures.tooBig(s.size, pictures.MAX_BYTES) } : pictures.read(await readFile(file));
+          }
+          ({ picture = null, why = "", note = "", remark = "" } = found);
+          if (found.pixels) picture = { pixels: found.pixels, width: found.pixels.width, height: found.pixels.height, cuts: new Map() };
+          if (found.pixels && found.moving) {
+            const { frames, lasts, cut, mime = "image/png" } = found.moving;
+            picture.moving = { key: framingKey(framing), lasts, at: 0, until: 0, frames: frames.map((data) => ({ id: ++pictureSerial, mime, data })) };
+            note = `${video ? "a video, " : ""}moving: ${frames.length} pictures for ${lasts.reduce((sum, ms) => sum + ms, 0) / 1000} s${cut ? `, the file's first ${pictures.PLAYED / 1000} s` : ""}`;
+          } else if (found.pixels && video) {
+            note = `a video${note ? `; ${note}` : ""}`;
+          }
+        }
+        [entry.mtime, entry.size] = [s.mtimeMs, s.size];
+      }
+    }
+  } catch (e) {
+    why = e?.code === "ENOENT" ? "was not found" : `cannot be read (${String(e?.code ?? "error").slice(0, 20)})`;
+    [entry.mtime, entry.size] = [-1, -1];
+  }
+  entry.at = Date.now();
+  entry.loading = false;
+  if (!changed || (!picture && !entry.picture && why === entry.why)) return;
+  if (picture) picture.id = ++pictureSerial;
+  const said = entry.why || entry.remark;
+  [entry.picture, entry.why, entry.remark] = [picture, why, remark];
+  why ||= remark; // said as a file that can't be used is, though the picture shows
+  // what became of it, for the debug log: now, and again when the log is switched on later
+  entry.said = picture ? (picture.pixels ? `kept at ${picture.width}x${picture.height}${picture.moving || video ? `, ${note}` : ""}` : `${picture.mime} ${picture.width}x${picture.height}, as it is${note ? ` (${note})` : ""}`) : `not shown: it ${why}`;
+  debug(`background picture: ${picture ? `read in ${Date.now() - began} ms, ${Math.ceil(entry.size / 1024)} KB, ` : ""}${entry.said}`);
+  // pictures no dial names any more are let go: a shrunk one is a few megabytes
+  for (const other of pictureFiles.keys()) {
+    if (other !== file && ![...controls.values()].some((c) => c.action === "dial" && pictureFile(c.settings) === other)) pictureFiles.delete(other);
+  }
+  if (why && why !== said) logOnce(`the dial's background picture ${why}`);
+  for (const [context, control] of controls) {
+    if (control.action !== "dial" || pictureFile(control.settings) !== file) continue;
+    // said on the dial too, once: a plain background with no word why would be a riddle
+    if (why && why !== said) dialOverlay(context, () => draw.notice(`The picture ${why}`), 5000);
+    else renderDial(context);
+  }
+  // a moving picture plays from now, not from the next look, which may be a second away
+  if (!movingTimer) playMoving();
+}
+
+let framingsTimer = null;
+function saveFramings() {
+  clearTimeout(framingsTimer);
+  framingsTimer = null;
+  try {
+    writeFileSync(PICTURES_FILE, JSON.stringify(framings, null, 2));
+  } catch (e) {
+    logOnce(`cannot save the picture's place: ${e.message}`);
+  }
+}
+
+/**
+ * The dial turned while its settings say turning zooms or moves the picture. The new framing is
+ * drawn at the dial's next look (DIAL_EVERY), not at every tick: each new framing is a new
+ * picture to cut and to send.
+ */
+function adjustPicture(context, d, settings, ticks) {
+  const file = pictureFile(settings);
+  const entry = pictureFiles.get(file);
+  if (!entry?.picture) return dialOverlay(context, () => draw.notice(file ? "No picture to adjust" : "Name a picture in the settings first"));
+  entry.turned = Date.now();
+  const what = settings.adjust;
+  const by = Math.trunc(Number(ticks)) || 0;
+  const f = { zoom: 100, x: 0, y: 0, ...framings[file] };
+  if (what === "zoom") f.zoom = within(f.zoom + by * ZOOM_STEP, ZOOM_MIN, ZOOM_MAX);
+  else f[what] = within(f[what] + by * MOVE_STEP, -100, 100);
+  delete framings[file]; // the one set up last is kept longest
+  framings[file] = f;
+  for (const old of Object.keys(framings).slice(0, -PICTURES_KEPT)) delete framings[old];
+  framingsTimer ??= setTimeout(saveFramings, 600); // one write for a run of turns
+  d.framing = { what, until: Date.now() + 1500 };
+  debug(`dial ${context}: picture ${what} -> ${f[what]}`);
 }
 
 // ---------- weather, from Open-Meteo (free, no account), as HubDeck's own weather gets it ----------
@@ -575,20 +892,40 @@ async function fetchJson(url) {
 //
 // Once a second the logs are read again and every control drawn again; a dial whose face moves
 // (the weather's sky, the clock's ring of seconds) is drawn again every DIAL_EVERY while it shows
-// that face, with the logs still read once a second. With no control of the plugin on screen
-// nothing runs.
+// that face, and so is a dial whose picture is being zoomed or moved, with the logs still read
+// once a second. A moving picture (a GIF, a video) has a clock of its own, playMoving, which draws
+// the dial when the picture's next one is due: a dial that plays one is drawn then, with what
+// changed meanwhile (the game's value, the clock), and not at the look, so it is sent no more
+// pictures than its moving picture makes, ten a second at most. With no control of the plugin on
+// screen nothing runs.
 
 /** { timer, due } of the next look, or null. */
 let looker = null;
 
-/** Is a dial on screen showing a face that moves? */
+/** Is a dial on screen showing a face that moves, or its picture as it is being zoomed or moved? */
 function movingDial() {
   for (const [context, { action, settings }] of controls) {
-    if (action !== "dial" || !moves(settings)) continue;
-    const face = FACES[dialOf(context, settings).face];
+    if (action !== "dial") continue;
+    const d = dialOf(context, settings);
+    if (d.framing && d.framing.until > Date.now()) return true;
+    if (!moves(settings)) continue;
+    const face = FACES[d.face];
     if (face === "clock" || face === "weather") return true;
   }
   return false;
+}
+
+/**
+ * Does a dial show a moving picture whose next picture is due within a second? It is drawn then,
+ * not at the look. (Not while its picture is being zoomed or moved: that is drawn at each look.)
+ */
+function playingSoon(context) {
+  const { action, settings } = controls.get(context) ?? {};
+  if (action !== "dial" || !moves(settings)) return false;
+  const d = dialOf(context, settings);
+  if (FACES[d.face] === "weather" || (d.framing && d.framing.until > Date.now())) return false;
+  const moving = pictureFiles.get(pictureFile(settings))?.picture?.moving;
+  return !!moving?.until && moving.until - Date.now() <= READ_EVERY;
 }
 
 /** Plans the next look, or none when nothing is on screen. A look planned sooner stays. */
@@ -596,6 +933,8 @@ function lookAgain() {
   if (!controls.size) {
     clearTimeout(looker?.timer);
     looker = null;
+    clearTimeout(movingTimer); // a moving picture's clock too: no dial shows it
+    movingTimer = null;
     games.clear(); // what the logs said is old by the time a control is back
     return;
   }
@@ -612,7 +951,9 @@ function look() {
     games.clear();
     readAt = Date.now();
   }
-  renderAll();
+  // a moving picture has a clock of its own, which is started here when there is one to play
+  if (!movingTimer) playMoving();
+  for (const context of controls.keys()) if (!playingSoon(context)) render(context);
   lookAgain();
 }
 
@@ -639,7 +980,7 @@ function log(message) {
 // the folder is looked at every few seconds, so making or deleting the file switches the log
 // while the plugin runs, and each switch is said in HubDeck's log. Every line goes to HubDeck's
 // log and to debug.log next to the remembered places. No texts from the settings (folders,
-// places), no game names: only events, contexts, choices and counts.
+// places, the picture's path), no game names: only events, contexts, choices and counts.
 
 /** The files that switch the log on: a file manager or an editor may add ".txt" to a new file's name. */
 const DEBUG_NAMES = ["debug", "debug.txt"];
@@ -672,9 +1013,9 @@ function debug(message) {
 }
 
 /** The settings that are choices, not texts. */
-const DEBUG_CHOICES = ["face", "value", "turn", "press", "cycle_fps", "cycle_frametime", "cycle_cpu_power", "cycle_gpu_power", "fpsmax", "frametimemax", "cpupowermax", "gpupowermax", "scrollaxis", "scrollway", "scrollamount", "weatherturn", "weatherpress", "clock", "units", "motion", "font", "color", "intensity", "background"];
+const DEBUG_CHOICES = ["face", "value", "turn", "press", "cycle_fps", "cycle_frametime", "cycle_cpu_power", "cycle_gpu_power", "fpsmax", "frametimemax", "cpupowermax", "gpupowermax", "scrollaxis", "scrollway", "scrollamount", "weatherturn", "weatherpress", "clock", "units", "motion", "font", "color", "intensity", "background", "darken", "adjust"];
 /** The settings that are texts: of these only whether they are filled in. */
-const DEBUG_TEXTS = ["folder", "socket", "place", "city"];
+const DEBUG_TEXTS = ["folder", "socket", "place", "city", "picture"];
 
 /** A control's settings for the debug log: the choices, and of the texts only whether they are filled in. */
 function debugSettings(settings) {
@@ -793,7 +1134,8 @@ function memoryNote() {
     const [count, bytes] = othersNow(process.ppid);
     parts.push(`other programs it started: ${count}, ${MB(bytes)}`);
   }
-  parts.push(`${measured ? `in the last ${lasted(since)}` : "since the plugin started"}: ${sent.pictures} pictures sent (${MB(sent.bytes)})`, `the plugin has run for ${lasted(process.uptime())}`);
+  const playing = [...controls.values()].some((c) => c.action === "dial" && moves(c.settings) && pictureFiles.get(pictureFile(c.settings))?.picture?.moving);
+  parts.push(`${measured ? `in the last ${lasted(since)}` : "since the plugin started"}: ${sent.pictures} pictures sent (${MB(sent.bytes)})`, `a moving picture ${playing ? "is" : "is not"} playing`, `the plugin has run for ${lasted(process.uptime())}`);
   measured = { at: now, cpu: used, hubdeck: hubdeck?.cpu };
   [sent.pictures, sent.bytes] = [0, 0];
   debug(`memory: ${parts.join("; ")}`);
@@ -807,6 +1149,8 @@ setInterval(() => {
     DEBUG = true;
     for (const [what, record] of crashes) process.on(what, record);
     debug(`debug log switched on: ${debugStarted()}; it is written to debug.log in the plugin's folder`);
+    // what was read before the log was on
+    for (const entry of pictureFiles.values()) if (entry.said) debug(`background picture, read earlier: ${entry.said}`);
     memoryNote();
   } else {
     debug("debug log switched off");
@@ -902,4 +1246,7 @@ ws.onmessage = ({ data }) => {
 };
 
 // HubDeck closed the connection: quit, it starts the plugin again next time
-ws.onclose = () => process.exit(0);
+ws.onclose = () => {
+  if (framingsTimer) saveFramings();
+  process.exit(0);
+};
