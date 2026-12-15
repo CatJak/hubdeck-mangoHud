@@ -1,0 +1,905 @@
+// HubDeck plugin for MangoHud: a game's FPS, frame time, CPU power or GPU power on a deck key,
+// and the Game dial (see below), which shows them on the round screen with the clock and the
+// weather.
+//
+// Reads the log MangoHud writes while it logs (mangohud.js), once a second while a control of the
+// plugin is on screen, and starts or stops the logging through MangoHud's control socket. Needs
+// Node 22 or later; no packages. See README.md.
+
+"use strict";
+
+const { execFile } = require("node:child_process");
+const { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } = require("node:fs");
+const { homedir } = require("node:os");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const draw = require("./dial.js");
+const mangohud = require("./mangohud.js");
+const scrolling = require("./scroll.js");
+
+process.on("exit", () => scrolling.stop()); // the scrolling helper does not outlive the plugin
+
+/** Where the picked weather places and the debug log are kept. */
+const STATE_DIR = process.env.MANGOHUD_STATE_DIR || __dirname;
+
+function run(program, args, timeout = 8000) {
+  return new Promise((resolve, reject) => {
+    execFile(program, args, { timeout }, (err, stdout, stderr) => {
+      if (err) reject(new Error((stderr || err.message).trim()));
+      else resolve(stdout);
+    });
+  });
+}
+
+// ---------- the game ----------
+
+/** How often the logs are read again, and the keys and the game's value drawn again (ms). */
+const READ_EVERY = 1000;
+const VALUES = mangohud.VALUES;
+/** folder -> what its newest log says (mangohud.js's read): read once a look, however many controls show it. */
+const games = new Map();
+/** When the logs were last read. */
+let readAt = 0;
+
+/** The value a control's settings pick, FPS unless one of the others. */
+const valueOf = (settings) => (VALUES.includes(settings?.value) ? settings.value : "fps");
+
+/** The folder a control's settings name: a path as typed or pasted (quotes around it or not), a file:// address, or ~/...; blank is the home folder, as for MangoHud. */
+function folderOf(settings) {
+  let folder = String(settings?.folder ?? "").trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  if (folder.startsWith("file://")) {
+    try {
+      folder = fileURLToPath(folder);
+    } catch {
+      // not an address of a file: taken as typed
+    }
+  }
+  if (folder === "~" || folder.startsWith("~/")) folder = path.join(homedir(), folder.slice(1));
+  // a name that is no full path is taken from the home folder
+  return path.resolve(homedir(), folder);
+}
+
+/** The control socket a control's settings name: MangoHud's control= setting, with or without its -%p. */
+function socketOf(settings) {
+  return String(settings?.socket ?? "").trim().replace(/^@/, "").replace(/-?%p$/, "") || "mangohud";
+}
+
+/** What the newest log in a folder says: read now if it was not read since the last look. */
+function gameIn(folder) {
+  let game = games.get(folder);
+  if (!game) {
+    game = mangohud.read(folder);
+    games.set(folder, game);
+  }
+  return game;
+}
+
+const gameOf = (settings) => gameIn(folderOf(settings));
+
+// ---------- the keys ----------
+
+/** context -> { action, settings } of the controls on screen */
+const controls = new Map();
+/** context -> the title last sent, to send only changes */
+const shown = new Map();
+/** context -> { text, until } a short message on the key */
+const notices = new Map();
+
+/** What a key's title starts with where the unit alone does not say which value it is: both powers are in watts. */
+const KEY_NAMES = { cpu_power: "CPU", gpu_power: "GPU" };
+
+/** A key's title: its value ("144 FPS", "CPU 45 W"), or "–" while no game logs. */
+function keyTitle(context, { settings }) {
+  const notice = notices.get(context);
+  if (notice && notice.until > Date.now()) return notice.text;
+  const game = gameOf(settings);
+  const value = valueOf(settings);
+  if (!game.live) return "–";
+  const text = mangohud.format(value, game.values[value]);
+  return KEY_NAMES[value] ? `${KEY_NAMES[value]} ${text}` : text;
+}
+
+function render(context) {
+  const control = controls.get(context);
+  if (!control) return;
+  if (control.action === "dial") return renderDial(context);
+  const title = keyTitle(context, control);
+  if (shown.get(context) === title) return;
+  shown.set(context, title);
+  send({ event: "setTitle", context, title });
+}
+
+function renderAll() {
+  for (const context of controls.keys()) render(context);
+}
+
+function notice(context, text, ms = 2000) {
+  notices.set(context, { text, until: Date.now() + ms });
+  render(context);
+  setTimeout(() => {
+    notices.delete(context);
+    render(context);
+  }, ms + 50);
+}
+
+async function press(context, { settings }) {
+  if ((settings?.press ?? "logging") !== "logging") return;
+  const taken = await mangohud.toggleLogging(socketOf(settings));
+  debug(`key ${context}: press, logging toggled in ${taken} MangoHud(s)`);
+  if (!taken) notice(context, "No game");
+}
+
+// ---------- the Game dial ----------
+//
+// The dial shows a face: one of the game's values (the stat face), the clock or the weather.
+// Turning goes through the game's values, or does another job (the volume, the faces, scrolling).
+// The weather face works like HubDeck's own weather: turning goes through the next hours, a press
+// shows today, tomorrow and three days. A press starts or stops MangoHud's logging, or does
+// another job.
+
+const FACES = ["stat", "clock", "weather"];
+/** How often a dial whose face moves is looked at again: the weather's sky moves at this pace. */
+const DIAL_EVERY = 200;
+/** context -> { face, value, overlay: { uri, until }, view, pick } */
+const dials = new Map();
+/** context -> the picture last sent */
+const dialShown = new Map();
+/** The setting that says where a value's ring is full, and its default. */
+const FULL = { fps: ["fpsmax", 144], frametime: ["frametimemax", 33], cpu_power: ["cpupowermax", 150], gpu_power: ["gpupowermax", 300] };
+
+function dialOf(context, settings) {
+  if (!dials.has(context)) {
+    const face = FACES.indexOf(settings?.face ?? "stat");
+    dials.set(context, { face: face < 0 ? 0 : face, value: valueOf(settings), overlay: null, view: { hour: 0, mode: 0 }, pick: 0 });
+  }
+  return dials.get(context);
+}
+
+const moves = (settings) => (settings?.motion ?? "yes") !== "no";
+
+/** The values turning goes through: those picked, or only the one the face starts on when none is. */
+function cycleOf(settings) {
+  const picked = VALUES.filter((v) => (settings?.[`cycle_${v}`] ?? "yes") !== "no");
+  return picked.length ? picked : [valueOf(settings)];
+}
+
+/** Where the ring of a value is full. */
+function fullAt(settings, value) {
+  const [key, otherwise] = FULL[value];
+  const n = Number(settings?.[key]);
+  return Number.isFinite(n) && n > 0 ? n : otherwise;
+}
+
+/** The value next to `value` among those turning goes through, the next or the one before; round and round. */
+function stepValue(value, way, cycle) {
+  let at = VALUES.indexOf(value);
+  for (let i = 0; i < VALUES.length; i++) {
+    at = around(at + way, VALUES.length);
+    if (cycle.includes(VALUES[at])) return VALUES[at];
+  }
+  return value;
+}
+
+function statFace(d, settings) {
+  const game = gameOf(settings);
+  const cycle = cycleOf(settings);
+  const v = game.values?.[d.value];
+  return draw.stat(
+    { live: game.live, program: game.program, text: mangohud.shown(d.value, v), label: mangohud.label(d.value), fill: Number.isFinite(v) ? v / fullAt(settings, d.value) : 0 },
+    { index: cycle.indexOf(d.value), count: cycle.length },
+  );
+}
+
+function dialPicture(context, { settings }) {
+  const d = dialOf(context, settings);
+  const now = Date.now();
+  if (d.overlay && d.overlay.until > now) return d.overlay.uri;
+  dress(settings);
+  switch (FACES[d.face]) {
+    case "weather": {
+      const w = weatherFor(settings);
+      if (w.choose) {
+        d.pick = Math.min(d.pick, w.choose.length - 1);
+        return draw.places(w.typed, w.choose[d.pick], d.pick, w.choose.length);
+      }
+      if (!w.current) return draw.weatherNote(w.error);
+      return draw.scene(w, d.view, moves(settings) ? (Math.round(now / DIAL_EVERY) * DIAL_EVERY) / 1000 % 3600 : 0.4);
+    }
+    case "clock":
+      return draw.clock(new Date(now), { seconds: moves(settings), hour12: settings?.clock === "12" ? true : settings?.clock === "24" ? false : undefined });
+    default:
+      return statFace(d, settings);
+  }
+}
+
+function renderDial(context) {
+  const control = controls.get(context);
+  if (!control) return;
+  const uri = dialPicture(context, control);
+  if (dialShown.get(context) === uri) return;
+  if (!dialShown.has(context)) send({ event: "setTitle", context, title: "" }); // no label over the picture
+  dialShown.set(context, uri);
+  send({ event: "setImage", context, image: uri });
+}
+
+/**
+ * Shows a picture over the dial's face for a moment. `picture` draws it: it is called once the
+ * dial's own font and colours are set, which another dial may have changed while this one waited.
+ */
+function dialOverlay(context, picture, ms = 1500) {
+  const d = dials.get(context);
+  if (!d) return;
+  dress(controls.get(context)?.settings);
+  d.overlay = { uri: picture(), until: Date.now() + ms };
+  renderDial(context);
+  setTimeout(() => renderDial(context), ms + 20); // the face again on time, between two looks
+}
+
+const around = (i, n) => ((i % n) + n) % n;
+
+async function dialTurn(context, control, ticks) {
+  if (DEBUG) debug(`dial ${context}: turn ${ticks}, before: ${debugDial(context, control.settings)}`);
+  try {
+    await dialTurned(context, control, ticks);
+  } finally {
+    if (DEBUG) debug(`dial ${context}: turn done, after: ${debugDial(context, control.settings)}`);
+  }
+}
+
+async function dialTurned(context, { settings }, ticks) {
+  if (!ticks) return;
+  const d = dialOf(context, settings);
+  dress(settings);
+  if (FACES[d.face] === "weather") {
+    const w = weatherFor(settings);
+    if (w.choose) {
+      d.pick = around(d.pick + Math.sign(ticks), w.choose.length);
+      return renderDial(context);
+    }
+    if ((settings?.weatherturn ?? "hours") === "hours") {
+      if (!w.current) return;
+      d.view = { mode: 0, hour: Math.min(Math.max(0, d.view.hour + ticks), Math.max(0, (w.hours?.length ?? 1) - 1)) };
+      return renderDial(context);
+    }
+  }
+  switch (settings?.turn ?? "values") {
+    case "values":
+      // the clock and the weather have no values to go through
+      if (FACES[d.face] !== "stat") return;
+      d.value = stepValue(d.value, Math.sign(ticks), cycleOf(settings));
+      return renderDial(context);
+    case "volume":
+      return systemVolume(context, ticks);
+    case "scroll":
+      return scrollWindow(context, settings, ticks);
+    case "faces":
+      d.face = around(d.face + Math.sign(ticks), FACES.length);
+      d.view = { hour: 0, mode: 0 };
+      renderDial(context);
+      return lookAgain(); // a face that moves is looked at more often
+  }
+}
+
+function nextFace(context, d) {
+  d.face = (d.face + 1) % FACES.length;
+  d.view = { hour: 0, mode: 0 };
+  renderDial(context);
+  lookAgain();
+}
+
+/** A press on the weather face. True when it was handled here. */
+function weatherPress(context, d, settings) {
+  const w = weatherFor(settings);
+  if (w.choose) {
+    pickPlace(w.typed, w.choose[Math.min(d.pick, w.choose.length - 1)]);
+    d.pick = 0;
+    renderAll();
+    return true;
+  }
+  switch (settings?.weatherpress ?? "view") {
+    case "view":
+      if (!w.current) return false;
+      // now, today, tomorrow, three days; then on to the next face when a press changes faces
+      if (d.view.mode === 3 && (settings?.press ?? "logging") === "face") return false;
+      d.view = { hour: 0, mode: (d.view.mode + 1) % 4 };
+      renderDial(context);
+      return true;
+    case "forecast":
+      if (!w.where) return false;
+      // the page HubDeck's own weather opens
+      send({ event: "openUrl", url: `https://www.meteoblue.com/en/weather/week/${w.where.latitude.toFixed(3)}N${w.where.longitude.toFixed(3)}E` });
+      return true;
+    case "refresh":
+      weatherFor(settings, true);
+      d.view = { hour: 0, mode: 0 };
+      dialOverlay(context, () => draw.notice("Refreshing the weather…"), 900);
+      return true;
+  }
+  return false;
+}
+
+async function dialPress(context, control) {
+  if (DEBUG) debug(`dial ${context}: press, before: ${debugDial(context, control.settings)}`);
+  try {
+    await dialPressed(context, control);
+  } finally {
+    if (DEBUG) debug(`dial ${context}: press done, after: ${debugDial(context, control.settings)}`);
+  }
+}
+
+async function dialPressed(context, { settings }) {
+  const d = dialOf(context, settings);
+  dress(settings);
+  try {
+    // a place to pick comes first: there is no weather to show until then
+    if (FACES[d.face] === "weather" && weatherFor(settings).choose) {
+      debug(`dial ${context}: press picks a place`);
+      return void weatherPress(context, d, settings);
+    }
+    if (FACES[d.face] === "weather" && weatherPress(context, d, settings)) return void debug(`dial ${context}: press handled by the weather face`);
+    debug(`dial ${context}: press does its own job (${String(settings?.press ?? "logging").slice(0, 20)})`);
+    switch (settings?.press ?? "logging") {
+      case "logging":
+        return await loggingPress(context, settings);
+      case "face":
+        return nextFace(context, d);
+      case "playpause":
+        return await playPause(context);
+    }
+  } catch (e) {
+    log(`dial: ${e.message}`);
+    debugFile(`dial ${context}: press failed: ${e?.stack ?? e}`);
+    dialOverlay(context, () => draw.notice("That didn't work"));
+  }
+}
+
+/** Starts or stops MangoHud's logging, and says which it was: off if the log was being written just before. */
+async function loggingPress(context, settings) {
+  const folder = folderOf(settings);
+  games.delete(folder); // how the log is now, not at the last look
+  const was = gameIn(folder).live;
+  const taken = await mangohud.toggleLogging(socketOf(settings));
+  debug(`dial ${context}: logging toggled in ${taken} MangoHud(s); the log was ${was ? "live" : "not live"}`);
+  if (!taken) return dialOverlay(context, () => draw.notice("MangoHud not found"));
+  dialOverlay(context, () => draw.notice(was ? "Logging off" : "Logging on"));
+}
+
+// turns come faster than wpctl answers: add them up and send one change at a time
+let volumeBusy = false;
+let volumeTicks = 0;
+async function systemVolume(context, ticks) {
+  volumeTicks += ticks;
+  if (volumeBusy) return;
+  volumeBusy = true;
+  try {
+    while (volumeTicks) {
+      const t = volumeTicks;
+      volumeTicks = 0;
+      const step = `${Math.abs(t) * 2}%${t > 0 ? "+" : "-"}`;
+      await run("wpctl", ["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", step]);
+    }
+    const out = await run("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"]);
+    const v = Number(out.match(/([\d.]+)/)?.[1] ?? 0);
+    const muted = /MUTED/.test(out);
+    dialOverlay(context, () => draw.value(v, muted ? "Muted" : "Volume", { muted }));
+  } catch (e) {
+    logOnce(`volume: ${e.message}`);
+    dialOverlay(context, () => draw.notice("Can't change the volume (wpctl)"));
+  } finally {
+    volumeBusy = false;
+  }
+}
+
+/** Scrolls the window under the mouse: clockwise is up (or right) as HubDeck's own Scroll, or the other way round if picked. */
+async function scrollWindow(context, settings, ticks) {
+  const clicks = Math.min(10, Math.max(1, Math.round(Number(settings?.scrollamount) || 1)));
+  const way = settings?.scrollway === "down" ? -1 : 1;
+  try {
+    await scrolling.scroll(way * ticks * clicks, settings?.scrollaxis === "horizontal");
+  } catch (e) {
+    logOnce(`scroll: ${e.message}`);
+    dialOverlay(context, () => draw.notice(/python3/.test(e.message) ? "Can't scroll: python3 is missing" : "Can't scroll (see HubDeck's log)"));
+  }
+}
+
+/** Play/pause the computer's player: the one playing, else the first. */
+async function playPause(context) {
+  const list = await run("busctl", ["--user", "--json=short", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames"]).catch(() => "");
+  const names = list ? JSON.parse(list).data[0] : [];
+  const players = names.filter((n) => n.startsWith("org.mpris.MediaPlayer2.") && !n.includes("kdeconnect"));
+  if (!players.length) return dialOverlay(context, () => draw.notice("Nothing to play"));
+  let chosen = players[0];
+  for (const name of players) {
+    const out = await run("busctl", ["--user", "--json=short", "get-property", name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlaybackStatus"]).catch(() => "");
+    if (out.includes('"Playing"')) {
+      chosen = name;
+      break;
+    }
+  }
+  await run("busctl", ["--user", "call", chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlayPause"]);
+}
+
+/** Draw what follows as this dial's settings ask. */
+function dress(settings) {
+  draw.look(settings);
+}
+
+// ---------- weather, from Open-Meteo (free, no account), as HubDeck's own weather gets it ----------
+
+const GEOCODING = process.env.MANGOHUD_GEOCODING_URL ?? "https://geocoding-api.open-meteo.com/v1/search";
+const FORECAST = process.env.MANGOHUD_FORECAST_URL ?? "https://api.open-meteo.com/v1/forecast";
+const WEATHER_EVERY = 15 * 60_000; // Open-Meteo updates every 15 minutes
+const PLACES_FILE = path.join(STATE_DIR, "places.json");
+const PLACES_KEPT = 50;
+/** What was typed (lower case) -> { name, latitude, longitude }: the place found or picked for it. */
+let picks = {};
+try {
+  const saved = JSON.parse(readFileSync(PLACES_FILE, "utf8"));
+  for (const [typed, p] of Object.entries(saved)) if (isPlace(p)) picks[typed] = { name: String(p.name), latitude: p.latitude, longitude: p.longitude };
+} catch {
+  // none picked yet
+}
+/** What was typed (lower case) -> { hits, error, at, loading }: a search going on or waiting for a pick. */
+const searches = new Map();
+/** "lat,lon|units" -> { where, current, hours, days, error, at, loading } */
+const weathers = new Map();
+
+function isPlace(p) {
+  return !!p && Number.isFinite(p.latitude) && Number.isFinite(p.longitude) && Math.abs(p.latitude) <= 90 && Math.abs(p.longitude) <= 180;
+}
+
+/**
+ * The dial's place. A HubDeck with the city search for plugins stores `Name|lat|lon`; otherwise it
+ * is the name typed (and dials set up before the search keep theirs in `city`).
+ */
+function placeOf(settings) {
+  const value = String(settings?.place || settings?.city || "").trim();
+  const [name, lat, lon] = value.split("|");
+  const at = { latitude: Number(lat), longitude: Number(lon) };
+  return lat !== undefined && lon !== undefined && lat.trim() && lon.trim() && isPlace(at) ? { name: name.trim(), where: at } : { name: value, where: null };
+}
+
+/**
+ * The weather face's weather: { place, where, current, hours, days } once there is some,
+ * { choose, typed } while several places have the name typed, { error } or {} (loading).
+ * `again`: get it from Open-Meteo now, a press asked for it.
+ */
+function weatherFor(settings, again = false) {
+  let { name: place, where } = placeOf(settings);
+  if (!place && !where) return { error: "Type a city in the dial's settings" };
+  if (!where) {
+    const typed = place.toLowerCase();
+    const pick = picks[typed];
+    if (pick) {
+      place = pick.name;
+      where = { latitude: pick.latitude, longitude: pick.longitude };
+    } else {
+      const s = searches.get(typed);
+      if (!s || (!s.loading && s.retry && Date.now() - s.at > 60_000)) search(typed, place);
+      if (s?.hits) return { choose: s.hits, typed: place };
+      return s?.error ? { error: s.error } : {};
+    }
+  }
+  const units = settings?.units === "imperial" ? "imperial" : "metric";
+  const key = `${where.latitude},${where.longitude}|${units}`;
+  const w = weathers.get(key);
+  if (!w?.loading && (!w || again || Date.now() - w.at > (w.error ? 60_000 : WEATHER_EVERY))) loadWeather(key, where, units);
+  if (w?.current) return { ...w, place };
+  return w?.error ? { error: w.error, where } : { where };
+}
+
+/**
+ * Looks up a typed place: "Springfield" finds every Springfield, for the dial to pick from;
+ * "Springfield, Illinois" or "Paris, US" narrows them by region, country or country code.
+ */
+async function search(typed, text) {
+  searches.set(typed, { loading: true, at: Date.now() });
+  try {
+    const [name, ...rest] = text.split(",").map((s) => s.trim()).filter(Boolean);
+    const geo = await fetchJson(`${GEOCODING}?name=${encodeURIComponent(name ?? "")}&count=10&language=en&format=json`);
+    const wanted = rest.map((s) => s.toLowerCase());
+    const hits = (Array.isArray(geo.results) ? geo.results : [])
+      .filter((h) => isPlace(h) && typeof h.name === "string")
+      .filter((h) => wanted.every((w) => [h.admin1, h.admin2, h.country, h.country_code].some((v) => String(v ?? "").toLowerCase().startsWith(w))))
+      .map((h) => ({ name: h.name, detail: [h.admin1, h.country].filter((v) => typeof v === "string" && v).join(", "), latitude: h.latitude, longitude: h.longitude }));
+    debug(`place search: ${hits.length} place(s) found (${Array.isArray(geo.results) ? geo.results.length : 0} in the answer)`);
+    if (!hits.length) searches.set(typed, { error: `No place called ${text}. Check the spelling, or add the country, e.g. "Paris, France"`, at: Date.now() });
+    else if (hits.length === 1) pickPlace(text, hits[0]);
+    else searches.set(typed, { hits, at: Date.now() });
+  } catch (e) {
+    logOnce(`place search: ${e.message}`);
+    debug(`place search failed: ${e.message}`);
+    searches.set(typed, { error: "Can't search for the place right now", retry: true, at: Date.now() });
+  }
+  renderAll();
+}
+
+/** Remembers the place for what was typed, so it is asked once. */
+function pickPlace(text, hit) {
+  const typed = text.toLowerCase();
+  delete picks[typed];
+  picks[typed] = { name: hit.name, latitude: hit.latitude, longitude: hit.longitude };
+  for (const old of Object.keys(picks).slice(0, -PLACES_KEPT)) delete picks[old];
+  searches.delete(typed);
+  try {
+    writeFileSync(PLACES_FILE, JSON.stringify(picks, null, 2));
+    debug(`place picked and saved (${Object.keys(picks).length} remembered)`);
+  } catch (e) {
+    logOnce(`cannot save the place: ${e.message}`);
+    debug(`place picked, not saved: ${e.message}`);
+  }
+}
+
+const numbers = (list) => (Array.isArray(list) ? list : []);
+
+async function loadWeather(key, where, units) {
+  const old = weathers.get(key);
+  weathers.set(key, { ...old, where, loading: true });
+  try {
+    const unit = units === "imperial" ? "&temperature_unit=fahrenheit" : "";
+    const f = await fetchJson(
+      `${FORECAST}?latitude=${where.latitude.toFixed(4)}&longitude=${where.longitude.toFixed(4)}&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto${unit}`,
+    );
+    const code = (v) => (Number.isInteger(v) ? v : -1);
+    if (!Number.isFinite(f.current?.temperature_2m)) throw new Error(typeof f.reason === "string" ? f.reason : "no weather in the answer");
+    const current = { temperature: f.current.temperature_2m, code: code(f.current.weather_code), day: f.current.is_day !== 0 };
+    // the hours from the current one on (the answer starts at midnight)
+    const now = String(f.current.time ?? "").slice(0, 13);
+    const times = numbers(f.hourly?.time).map(String);
+    const start = Math.max(0, times.findIndex((x) => x.slice(0, 13) >= now));
+    const hours = times
+      .map((x, i) => [x.slice(11, 16), f.hourly.temperature_2m?.[i], code(f.hourly.weather_code?.[i])])
+      .slice(start, start + 24)
+      .filter(([, t]) => Number.isFinite(t));
+    const days = numbers(f.daily?.time)
+      .map((d, i) => [String(d), f.daily.temperature_2m_min?.[i], f.daily.temperature_2m_max?.[i], code(f.daily.weather_code?.[i])])
+      .filter(([, lo, hi]) => Number.isFinite(lo) && Number.isFinite(hi));
+    weathers.set(key, { where, current, hours, days, at: Date.now() });
+    debug(`weather loaded: ${hours.length} hours, ${days.length} days`);
+  } catch (e) {
+    logOnce(`weather: ${e.message}`);
+    debug(`weather failed: ${e.message}`);
+    // keep showing the last weather if there was one
+    weathers.set(key, { ...old, where, error: old?.current ? undefined : "No weather right now", at: Date.now(), loading: false });
+  }
+  renderAll();
+}
+
+async function fetchJson(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+// ---------- the pace ----------
+//
+// Once a second the logs are read again and every control drawn again; a dial whose face moves
+// (the weather's sky, the clock's ring of seconds) is drawn again every DIAL_EVERY while it shows
+// that face, with the logs still read once a second. With no control of the plugin on screen
+// nothing runs.
+
+/** { timer, due } of the next look, or null. */
+let looker = null;
+
+/** Is a dial on screen showing a face that moves? */
+function movingDial() {
+  for (const [context, { action, settings }] of controls) {
+    if (action !== "dial" || !moves(settings)) continue;
+    const face = FACES[dialOf(context, settings).face];
+    if (face === "clock" || face === "weather") return true;
+  }
+  return false;
+}
+
+/** Plans the next look, or none when nothing is on screen. A look planned sooner stays. */
+function lookAgain() {
+  if (!controls.size) {
+    clearTimeout(looker?.timer);
+    looker = null;
+    games.clear(); // what the logs said is old by the time a control is back
+    return;
+  }
+  const due = Date.now() + (movingDial() ? DIAL_EVERY : READ_EVERY);
+  if (looker && looker.due <= due) return;
+  clearTimeout(looker?.timer);
+  looker = { due, timer: setTimeout(look, due - Date.now()) };
+}
+
+function look() {
+  looker = null;
+  // a look a little early still reads: the dial's looks don't fall on the second
+  if (Date.now() - readAt >= READ_EVERY - DIAL_EVERY / 2) {
+    games.clear();
+    readAt = Date.now();
+  }
+  renderAll();
+  lookAgain();
+}
+
+// ---------- HubDeck ----------
+
+const { HUBDECK_PORT: port, HUBDECK_PLUGIN: pluginId, HUBDECK_TOKEN: token } = process.env;
+const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+
+/** The pictures sent to HubDeck since the debug log last noted the memory, and their size. */
+const sent = { pictures: 0, bytes: 0 };
+
+function send(message) {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  if (message.event === "setImage") [sent.pictures, sent.bytes] = [sent.pictures + 1, sent.bytes + message.image.length];
+  ws.send(JSON.stringify(message));
+}
+
+function log(message) {
+  send({ event: "log", message: `mangohud: ${message}` });
+}
+
+// ---------- debug log: what HubDeck sends and what the dial does with it ----------
+// On while a file named `debug` or `debug.txt` is in the plugin's folder (or with MANGOHUD_DEBUG=1):
+// the folder is looked at every few seconds, so making or deleting the file switches the log
+// while the plugin runs, and each switch is said in HubDeck's log. Every line goes to HubDeck's
+// log and to debug.log next to the remembered places. No texts from the settings (folders,
+// places), no game names: only events, contexts, choices and counts.
+
+/** The files that switch the log on: a file manager or an editor may add ".txt" to a new file's name. */
+const DEBUG_NAMES = ["debug", "debug.txt"];
+const DEBUG_LOOK_EVERY = 3000;
+const debugAsked = () => process.env.MANGOHUD_DEBUG === "1" || DEBUG_NAMES.some((name) => existsSync(path.join(STATE_DIR, name)));
+let DEBUG = debugAsked();
+const DEBUG_FILE = path.join(STATE_DIR, "debug.log");
+const DEBUG_FILE_MAX = 1_000_000;
+
+function debugFile(line) {
+  if (!DEBUG) return;
+  try {
+    let size = 0;
+    try {
+      size = statSync(DEBUG_FILE).size;
+    } catch {
+      // no file yet
+    }
+    if (size > DEBUG_FILE_MAX) writeFileSync(DEBUG_FILE, "");
+    appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${line}\n`);
+  } catch {
+    // the folder cannot be written: HubDeck's log still has the line
+  }
+}
+
+function debug(message) {
+  if (!DEBUG) return;
+  debugFile(message);
+  log(`debug: ${message}`);
+}
+
+/** The settings that are choices, not texts. */
+const DEBUG_CHOICES = ["face", "value", "turn", "press", "cycle_fps", "cycle_frametime", "cycle_cpu_power", "cycle_gpu_power", "fpsmax", "frametimemax", "cpupowermax", "gpupowermax", "scrollaxis", "scrollway", "scrollamount", "weatherturn", "weatherpress", "clock", "units", "motion", "font", "color", "intensity", "background"];
+/** The settings that are texts: of these only whether they are filled in. */
+const DEBUG_TEXTS = ["folder", "socket", "place", "city"];
+
+/** A control's settings for the debug log: the choices, and of the texts only whether they are filled in. */
+function debugSettings(settings) {
+  const s = settings ?? {};
+  const choices = DEBUG_CHOICES.filter((k) => s[k] !== undefined).map((k) => `${k}=${String(s[k]).slice(0, 20)}`);
+  const texts = DEBUG_TEXTS.filter((k) => String(s[k] ?? "").trim()).map((k) => `${k}:set`);
+  const others = Object.keys(s).filter((k) => !DEBUG_CHOICES.includes(k) && !DEBUG_TEXTS.includes(k));
+  return [...choices, ...texts, ...(others.length ? [`other keys: ${others.join(",").slice(0, 80)}`] : [])].join(" ") || "none";
+}
+
+/** What a dial is doing, in one line. */
+function debugDial(context, settings) {
+  const d = dials.get(context);
+  if (!d) return "no state yet";
+  let weather = "";
+  if (FACES[d.face] === "weather") weather = ` weather=${weatherPeek(settings)}`;
+  const game = games.get(folderOf(settings));
+  const state = !game ? "not-read" : game.live ? "live" : game.file ? "not-live" : "no-log";
+  return `face=${FACES[d.face]} value=${d.value} pick=${d.pick} view=${d.view.mode}/${d.view.hour} overlay=${d.overlay && d.overlay.until > Date.now() ? "yes" : "no"} log=${state}${weather}`;
+}
+
+/** The weather face's situation, without starting a search or a download. */
+function weatherPeek(settings) {
+  const { name, where } = placeOf(settings);
+  if (!name && !where) return "no-place-typed";
+  if (where) return "place-with-coordinates";
+  const typed = name.toLowerCase();
+  if (picks[typed]) return "place-picked";
+  const s = searches.get(typed);
+  if (!s) return "not-searched";
+  if (s.loading) return "searching";
+  if (s.hits) return `choose-of-${s.hits.length}`;
+  return s.error ? "search-error" : "unknown";
+}
+
+/** While the log is on, what ends the plugin is put on record. */
+const crashes = ["uncaughtException", "unhandledRejection"].map((what) => [
+  what,
+  (e) => {
+    // the plugin ends as it would without this, and HubDeck starts it again; the reason is on record
+    debugFile(`${what}: ${e?.stack ?? e}`);
+    console.error(e);
+    process.exit(1);
+  },
+]);
+const debugStarted = () => `version ${require("./manifest.json").version}, node ${process.version}, pid ${process.pid}`;
+
+// How much memory and processor the plugin and HubDeck take: noted when the log starts and
+// every ten minutes while it is on, so that a long run can be judged from the log alone. Only
+// read: the plugin's own figures from Node, HubDeck's from /proc (it started the plugin, so it
+// is the plugin's parent). The processor and the pictures sent are counted from the note before,
+// whether the log was on all that time or not.
+const MEMORY_EVERY = Number(process.env.MANGOHUD_MEMORY_EVERY) || 600_000;
+const MB = (bytes) => `${Math.round(bytes / 1048576)} MB`;
+const share = (seconds, of) => `${((100 * seconds) / Math.max(of, 0.001)).toFixed(1)}% of a core`;
+const lasted = (seconds) => (seconds < 90 ? `${Math.round(seconds)} s` : seconds < 5400 ? `${Math.round(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h ${Math.round((seconds % 3600) / 60)} min`);
+/** When the memory was last noted, and the processor time the plugin (µs) and HubDeck (s) had used by then. */
+let measured = null;
+
+/** A program by its pid, from /proc: { parent, name, now, most (bytes of memory), cpu (seconds so far) }, or null. */
+function programNow(pid) {
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" "); // what follows the name, which may hold spaces
+    const kb = (key) => Number(new RegExp(`^${key}:\\s+(\\d+) kB`, "m").exec(status)?.[1] ?? 0) * 1024;
+    return { parent: Number(fields[1]), name: (/^Name:\s+(.*)$/m.exec(status)?.[1] ?? "").replace(/[^\x20-\x7e]/g, "?").slice(0, 30), now: kb("VmRSS"), most: kb("VmHWM"), cpu: (Number(fields[11]) + Number(fields[12])) / 100 };
+  } catch {
+    return null; // it has ended, or there is no /proc here
+  }
+}
+
+/** The programs HubDeck started, and those they started, but for the plugin and its own: [how many, their memory (bytes)]. */
+function othersNow(hubdeck) {
+  try {
+    const programs = new Map();
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      const p = programNow(Number(name));
+      if (p) programs.set(Number(name), p);
+    }
+    // up from a program to the one that started it, and on: is HubDeck there, and not by way of the plugin?
+    const under = (pid) => {
+      for (let at = pid, steps = 0; steps < 64; steps++) {
+        if (at === process.pid) return false;
+        const up = programs.get(at)?.parent;
+        if (up === hubdeck) return true;
+        if (up === undefined || up <= 1) return false;
+        at = up;
+      }
+      return false;
+    };
+    let [count, bytes] = [0, 0];
+    for (const [pid, p] of programs) if (pid !== hubdeck && under(pid)) [count, bytes] = [count + 1, bytes + p.now];
+    return [count, bytes];
+  } catch {
+    return [0, 0];
+  }
+}
+
+/** One line for the debug log: see above. The next is due MEMORY_EVERY after it, whenever it was made. */
+let memoryTimer = null;
+function memoryNote() {
+  clearTimeout(memoryTimer);
+  memoryTimer = setTimeout(memoryNote, MEMORY_EVERY);
+  if (!DEBUG) return;
+  const now = Date.now();
+  const mine = process.memoryUsage();
+  const cpu = process.cpuUsage();
+  const used = cpu.user + cpu.system;
+  const since = measured ? (now - measured.at) / 1000 : process.uptime();
+  const parts = [`plugin ${MB(mine.rss)} (most ${MB(process.resourceUsage().maxRSS * 1024)}; heap ${MB(mine.heapUsed)}), ${share((used - (measured?.cpu ?? 0)) / 1e6, since)}`];
+  const hubdeck = programNow(process.ppid);
+  if (hubdeck) {
+    parts.push(`HubDeck (${hubdeck.name}, pid ${process.ppid}) ${MB(hubdeck.now)} (most ${MB(hubdeck.most)})${measured?.hubdeck === undefined ? "" : `, ${share(hubdeck.cpu - measured.hubdeck, since)}`}`);
+    const [count, bytes] = othersNow(process.ppid);
+    parts.push(`other programs it started: ${count}, ${MB(bytes)}`);
+  }
+  parts.push(`${measured ? `in the last ${lasted(since)}` : "since the plugin started"}: ${sent.pictures} pictures sent (${MB(sent.bytes)})`, `the plugin has run for ${lasted(process.uptime())}`);
+  measured = { at: now, cpu: used, hubdeck: hubdeck?.cpu };
+  [sent.pictures, sent.bytes] = [0, 0];
+  debug(`memory: ${parts.join("; ")}`);
+}
+if (DEBUG) for (const [what, record] of crashes) process.on(what, record);
+// the debug file made or deleted while the plugin runs
+setInterval(() => {
+  const asked = debugAsked();
+  if (asked === DEBUG) return;
+  if (asked) {
+    DEBUG = true;
+    for (const [what, record] of crashes) process.on(what, record);
+    debug(`debug log switched on: ${debugStarted()}; it is written to debug.log in the plugin's folder`);
+    memoryNote();
+  } else {
+    debug("debug log switched off");
+    DEBUG = false;
+    for (const [what, record] of crashes) process.off(what, record);
+  }
+}, DEBUG_LOOK_EVERY);
+
+const logged = new Set();
+/** Logs a problem the first time it happens, not on every refresh. */
+function logOnce(message) {
+  if (logged.has(message)) return;
+  if (logged.size >= 200) logged.clear(); // not a list that grows for ever
+  logged.add(message);
+  log(message);
+}
+
+ws.onopen = () => {
+  send({ event: "register", plugin: pluginId, token });
+  debug(`started: ${debugStarted()}; the debug log is on, written to debug.log in the plugin's folder`);
+  memoryNote();
+};
+
+/** Controls whose press came as a keyDown and whose keyUp is still to come. */
+const down = new Set();
+
+/** A press: the dial's, or a key's. */
+function pressed(context, control) {
+  if (control.action === "dial") dialPress(context, control);
+  else press(context, control).catch((e) => log(`press: ${e.message}`));
+}
+
+ws.onmessage = ({ data }) => {
+  let m;
+  try {
+    m = JSON.parse(data);
+  } catch {
+    return; // not a message
+  }
+  if (DEBUG) {
+    const extra = [m?.ticks !== undefined ? `ticks=${m.ticks}` : "", m?.event === "error" ? `message=${String(m.message).slice(0, 200)}` : "", m?.settings ? `settings: ${debugSettings(m.settings)}` : ""].filter(Boolean).join(" ");
+    debug(`received ${m?.event} action=${m?.action} context=${m?.context}${extra ? ` ${extra}` : ""}`);
+  }
+  switch (m?.event) {
+    case "willAppear":
+      controls.set(m.context, { action: m.action, settings: m.settings ?? {} });
+      shown.delete(m.context);
+      dialShown.delete(m.context);
+      if (m.action === "dial") {
+        if (DEBUG && dials.has(m.context)) debug(`dial ${m.context}: willAppear forgets its state (was: ${debugDial(m.context, m.settings)})`);
+        dials.delete(m.context); // settings changed: start from its face
+      }
+      render(m.context);
+      lookAgain();
+      break;
+    case "willDisappear":
+      controls.delete(m.context);
+      down.delete(m.context);
+      shown.delete(m.context);
+      dialShown.delete(m.context);
+      lookAgain();
+      break;
+    case "keyDown": {
+      const control = { action: m.action, settings: m.settings ?? {} };
+      controls.set(m.context, control);
+      down.add(m.context);
+      pressed(m.context, control);
+      break;
+    }
+    case "keyUp": {
+      // the release of a press that was done at its keyDown
+      if (down.delete(m.context)) break;
+      // A keyUp with no keyDown before it: HubDeck (0.2.5) sends a press this way when the control
+      // also has a hold or a double press bound. It is the press, every time: quick presses in
+      // a row all count. (So a hold also presses, and a double press never runs: it comes as two
+      // presses.)
+      debug(`${m.context}: keyUp without keyDown: taken as the press`);
+      const control = { action: m.action, settings: m.settings ?? {} };
+      controls.set(m.context, control);
+      pressed(m.context, control);
+      break;
+    }
+    case "dialRotate": {
+      const control = { action: m.action, settings: m.settings ?? {} };
+      controls.set(m.context, control);
+      if (m.action === "dial") dialTurn(m.context, control, m.ticks);
+      break;
+    }
+    case "error":
+      console.error(m.message);
+      break;
+  }
+};
+
+// HubDeck closed the connection: quit, it starts the plugin again next time
+ws.onclose = () => process.exit(0);

@@ -1,0 +1,581 @@
+{
+  "id": "io.github.catjak.mangohud",
+  "name": "MangoHud",
+  "version": "0.1.0",
+  "command": "node plugin.js",
+  "permissions": [
+    "files",
+    "processes",
+    "network"
+  ],
+  "actions": [
+    {
+      "id": "stat",
+      "name": "Game stat",
+      "description": "Shows one value of the game MangoHud is logging, read from its log once a second: FPS, frame time, CPU power or GPU power, e.g. \"144 FPS\". Shows a dash while no game is logging. A press starts or stops MangoHud's logging, which needs control=mangohud-%p in MangoHud's config.",
+      "icon": "gamepad-2",
+      "inputs": [
+        "press"
+      ],
+      "params": [
+        {
+          "key": "value",
+          "label": "Shows",
+          "type": "select",
+          "default": "fps",
+          "options": [
+            [
+              "fps",
+              "FPS"
+            ],
+            [
+              "frametime",
+              "Frame time"
+            ],
+            [
+              "cpu_power",
+              "CPU power"
+            ],
+            [
+              "gpu_power",
+              "GPU power"
+            ]
+          ]
+        },
+        {
+          "key": "folder",
+          "label": "MangoHud log folder (blank: your home folder)",
+          "type": "text",
+          "default": "",
+          "help": "The folder MangoHud's output_folder setting names, e.g. ~/mangologs. MangoHud writes to your home folder when output_folder is not set. The plugin reads the newest log there."
+        },
+        {
+          "key": "press",
+          "label": "Pressing does",
+          "type": "select",
+          "default": "logging",
+          "options": [
+            [
+              "logging",
+              "Starts / stops MangoHud logging"
+            ],
+            [
+              "nothing",
+              "Nothing"
+            ]
+          ]
+        },
+        {
+          "key": "socket",
+          "label": "MangoHud control socket name",
+          "type": "text",
+          "default": "mangohud",
+          "help": "Starting and stopping the logging from the deck needs control=mangohud-%p in MangoHud's config. Leave this as mangohud for control=mangohud-%p or control=mangohud; for another name, type it without the -%p."
+        }
+      ]
+    },
+    {
+      "id": "dial",
+      "name": "Game dial",
+      "description": "For the dial. Shows the game MangoHud is logging: its FPS, frame time, CPU power or GPU power, with a ring and the game's name. Turn to go through them, press to start or stop MangoHud's logging. It can show the clock or the weather instead; the weather works like HubDeck's own: a moving sky, turning goes through the next hours, a press shows today, tomorrow and three days.",
+      "icon": "circle-dot",
+      "inputs": [
+        "press",
+        "turn"
+      ],
+      "params": [
+        {
+          "key": "face",
+          "label": "Face",
+          "type": "select",
+          "default": "stat",
+          "options": [
+            [
+              "stat",
+              "Game stats"
+            ],
+            [
+              "clock",
+              "Clock"
+            ],
+            [
+              "weather",
+              "Weather"
+            ]
+          ]
+        },
+        {
+          "key": "value",
+          "label": "Game stats: starts on",
+          "type": "select",
+          "default": "fps",
+          "options": [
+            [
+              "fps",
+              "FPS"
+            ],
+            [
+              "frametime",
+              "Frame time"
+            ],
+            [
+              "cpu_power",
+              "CPU power"
+            ],
+            [
+              "gpu_power",
+              "GPU power"
+            ]
+          ]
+        },
+        {
+          "key": "cycle_fps",
+          "label": "Turning goes through: FPS",
+          "type": "select",
+          "default": "yes",
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ]
+          ]
+        },
+        {
+          "key": "cycle_frametime",
+          "label": "Turning goes through: Frame time",
+          "type": "select",
+          "default": "yes",
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ]
+          ]
+        },
+        {
+          "key": "cycle_cpu_power",
+          "label": "Turning goes through: CPU power",
+          "type": "select",
+          "default": "yes",
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ]
+          ]
+        },
+        {
+          "key": "cycle_gpu_power",
+          "label": "Turning goes through: GPU power",
+          "type": "select",
+          "default": "yes",
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ]
+          ]
+        },
+        {
+          "key": "turn",
+          "label": "Turning does",
+          "type": "select",
+          "default": "values",
+          "options": [
+            [
+              "values",
+              "Goes through the game values"
+            ],
+            [
+              "volume",
+              "Computer volume"
+            ],
+            [
+              "faces",
+              "Switch faces"
+            ],
+            [
+              "scroll",
+              "Scroll the window under the mouse"
+            ],
+            [
+              "nothing",
+              "Nothing"
+            ]
+          ]
+        },
+        {
+          "key": "scrollaxis",
+          "label": "Scrolling: direction",
+          "type": "select",
+          "default": "vertical",
+          "options": [
+            [
+              "vertical",
+              "Up / down"
+            ],
+            [
+              "horizontal",
+              "Left / right"
+            ]
+          ],
+          "help": "Scrolling needs python3 and HubDeck's udev rule for /dev/uinput, the one HubDeck's own hotkeys and scrolling use."
+        },
+        {
+          "key": "scrollway",
+          "label": "Scrolling: turning clockwise",
+          "type": "select",
+          "default": "up",
+          "options": [
+            [
+              "up",
+              "Scrolls up (or right)"
+            ],
+            [
+              "down",
+              "Scrolls down (or left)"
+            ]
+          ],
+          "help": "Scrolls up (or right) is what HubDeck's own Scroll does. Pick the other if it feels the wrong way round, as people pick natural scrolling on a touchpad or not."
+        },
+        {
+          "key": "scrollamount",
+          "label": "Scrolling: wheel clicks per detent",
+          "type": "number",
+          "default": 1,
+          "min": 1,
+          "max": 10
+        },
+        {
+          "key": "press",
+          "label": "Pressing does",
+          "type": "select",
+          "default": "logging",
+          "options": [
+            [
+              "logging",
+              "Starts / stops MangoHud logging"
+            ],
+            [
+              "face",
+              "Next face"
+            ],
+            [
+              "playpause",
+              "Play / pause"
+            ],
+            [
+              "nothing",
+              "Nothing"
+            ]
+          ]
+        },
+        {
+          "key": "fpsmax",
+          "label": "Ring full at (FPS)",
+          "type": "number",
+          "default": 144,
+          "min": 30,
+          "max": 1000
+        },
+        {
+          "key": "frametimemax",
+          "label": "Ring full at (frame time, ms)",
+          "type": "number",
+          "default": 33,
+          "min": 1,
+          "max": 1000
+        },
+        {
+          "key": "cpupowermax",
+          "label": "Ring full at (CPU power, W)",
+          "type": "number",
+          "default": 150,
+          "min": 1,
+          "max": 1000
+        },
+        {
+          "key": "gpupowermax",
+          "label": "Ring full at (GPU power, W)",
+          "type": "number",
+          "default": 300,
+          "min": 1,
+          "max": 1000
+        },
+        {
+          "key": "folder",
+          "label": "MangoHud log folder (blank: your home folder)",
+          "type": "text",
+          "default": "",
+          "help": "The folder MangoHud's output_folder setting names, e.g. ~/mangologs. MangoHud writes to your home folder when output_folder is not set. The plugin reads the newest log there."
+        },
+        {
+          "key": "socket",
+          "label": "MangoHud control socket name",
+          "type": "text",
+          "default": "mangohud",
+          "help": "Starting and stopping the logging from the deck needs control=mangohud-%p in MangoHud's config. Leave this as mangohud for control=mangohud-%p or control=mangohud; for another name, type it without the -%p."
+        },
+        {
+          "key": "place",
+          "label": "Weather: city",
+          "type": "place",
+          "default": "",
+          "help": "Type a city, then look at the dial's weather face: if several places have that name, turn the dial to see them and press to pick one. To pick again, change what you typed, e.g. add the country: \"Paris, France\". The weather comes from Open-Meteo (free, no account)."
+        },
+        {
+          "key": "units",
+          "label": "Weather: temperature in",
+          "type": "select",
+          "default": "metric",
+          "options": [
+            [
+              "metric",
+              "°C"
+            ],
+            [
+              "imperial",
+              "°F"
+            ]
+          ]
+        },
+        {
+          "key": "weatherturn",
+          "label": "Weather face: turning",
+          "type": "select",
+          "default": "hours",
+          "options": [
+            [
+              "hours",
+              "Goes through the next hours"
+            ],
+            [
+              "same",
+              "Does the job picked above"
+            ]
+          ]
+        },
+        {
+          "key": "weatherpress",
+          "label": "Weather face: a press",
+          "type": "select",
+          "default": "view",
+          "options": [
+            [
+              "view",
+              "Today, tomorrow, three days"
+            ],
+            [
+              "forecast",
+              "Opens the forecast"
+            ],
+            [
+              "refresh",
+              "Refreshes the weather"
+            ],
+            [
+              "same",
+              "Does the job picked above"
+            ]
+          ],
+          "help": "With \"Today, tomorrow, three days\" and a press set to \"Next face\", the press after the three days goes on to the next face."
+        },
+        {
+          "key": "clock",
+          "label": "Clock",
+          "type": "select",
+          "default": "auto",
+          "options": [
+            [
+              "auto",
+              "As the system"
+            ],
+            [
+              "24",
+              "24-hour"
+            ],
+            [
+              "12",
+              "12-hour"
+            ]
+          ]
+        },
+        {
+          "key": "font",
+          "label": "Font",
+          "type": "select",
+          "default": "plex",
+          "options": [
+            [
+              "plex",
+              "HubDeck's own (IBM Plex Sans)"
+            ],
+            [
+              "noto-sans",
+              "Noto Sans"
+            ],
+            [
+              "liberation-sans",
+              "Liberation Sans"
+            ],
+            [
+              "noto-serif",
+              "Noto Serif"
+            ],
+            [
+              "liberation-serif",
+              "Liberation Serif"
+            ],
+            [
+              "noto-mono",
+              "Noto Sans Mono"
+            ],
+            [
+              "liberation-mono",
+              "Liberation Mono"
+            ]
+          ],
+          "help": "A font this computer doesn't have is drawn in HubDeck's own."
+        },
+        {
+          "key": "color",
+          "label": "Colour (the ring and highlights)",
+          "type": "select",
+          "default": "purple",
+          "options": [
+            [
+              "purple",
+              "Purple"
+            ],
+            [
+              "blue",
+              "Blue"
+            ],
+            [
+              "teal",
+              "Teal"
+            ],
+            [
+              "green",
+              "Green"
+            ],
+            [
+              "amber",
+              "Amber"
+            ],
+            [
+              "orange",
+              "Orange"
+            ],
+            [
+              "red",
+              "Red"
+            ],
+            [
+              "pink",
+              "Pink"
+            ],
+            [
+              "white",
+              "White"
+            ]
+          ]
+        },
+        {
+          "key": "intensity",
+          "label": "Colour intensity",
+          "type": "select",
+          "default": "pastel",
+          "options": [
+            [
+              "pastel",
+              "Pastel"
+            ],
+            [
+              "light",
+              "Light"
+            ],
+            [
+              "vivid",
+              "Vivid"
+            ],
+            [
+              "bold",
+              "Bold"
+            ],
+            [
+              "deep",
+              "Deep"
+            ]
+          ],
+          "help": "White is the same at every intensity."
+        },
+        {
+          "key": "background",
+          "label": "Background",
+          "type": "select",
+          "default": "purple",
+          "options": [
+            [
+              "purple",
+              "Dark purple"
+            ],
+            [
+              "black",
+              "Black"
+            ],
+            [
+              "graphite",
+              "Graphite"
+            ],
+            [
+              "navy",
+              "Navy"
+            ],
+            [
+              "forest",
+              "Forest green"
+            ],
+            [
+              "wine",
+              "Wine red"
+            ]
+          ]
+        },
+        {
+          "key": "motion",
+          "label": "Motion",
+          "type": "select",
+          "default": "yes",
+          "options": [
+            [
+              "yes",
+              "The sky moves, the clock's ring counts seconds"
+            ],
+            [
+              "no",
+              "Still pictures"
+            ]
+          ],
+          "help": "Still pictures are sent to HubDeck far less often."
+        }
+      ]
+    }
+  ]
+}

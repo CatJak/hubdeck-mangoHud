@@ -1,0 +1,16 @@
+{
+  "name": "hubdeck-mangohud",
+  "version": "0.1.0",
+  "description": "HubDeck plugin for MangoHud: a game's FPS, frame time and CPU and GPU power on the deck",
+  "scripts": {
+    "test": "node test/mangohud.mjs && node test/e2e.mjs"
+  },
+  "license": "GPL-3.0-only",
+  "devDependencies": {
+    "ws": "^8.23.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}
