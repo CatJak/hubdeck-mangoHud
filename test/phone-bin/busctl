@@ -1,0 +1,5 @@
+#!/bin/sh
+# The computer's own busctl ($REAL_BUSCTL), for the phone notification tests, on their private
+# session bus. Records each call, one per line, as test/bin/busctl does.
+echo "$*" >> "${FAKE_BUSCTL_LOG:-/dev/null}"
+exec "${REAL_BUSCTL:?}" "$@"

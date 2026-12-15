@@ -4,7 +4,8 @@ A [HubDeck](https://github.com/Przemotar/hubdeck) plugin that puts the game you 
 deck, from [MangoHud](https://github.com/flightlessmango/MangoHud)'s log on Linux: its FPS, frame
 time, CPU power and GPU power on a key or on the round dial, and a press that starts or stops
 MangoHud's logging. The dial can also show the clock and the weather, and a picture, GIF or video
-of yours behind the game and the clock.
+of yours behind the game and the clock. If you turn it on, it can also show your phone's
+notifications as they come, through KDE Connect.
 
 ## Contents
 
@@ -14,6 +15,7 @@ of yours behind the game and the clock.
 - [Install](#install)
 - [The Game stat key](#the-game-stat-key)
 - [The Game dial](#the-game-dial)
+- [Phone notifications (optional)](#phone-notifications-optional)
 - [Limits](#limits)
 - [If something doesn't work](#if-something-doesnt-work)
 - [Testing on your deck](#testing-on-your-deck)
@@ -30,7 +32,8 @@ of yours behind the game and the clock.
 - **Game dial** (the dial) shows the game's value on the round screen, with a ring, the game's
   name and a dot for each value you turn through. Turn for the next value, press to start or stop
   the logging. It can show the clock or the weather instead, and a picture, GIF or video of yours
-  behind the game and the clock.
+  behind the game and the clock. If you turn it on (it is off unless you do), a new notification
+  from your phone takes the dial for a while; that needs KDE Connect.
 
 The plugin reads the log file MangoHud writes while it logs. It does not touch the game, and it
 never changes or deletes MangoHud's logs.
@@ -45,7 +48,12 @@ never changes or deletes MangoHud's logs.
 - **Python 3 and access to `/dev/uinput`**, only for scrolling with the dial. Fedora has Python 3;
   HubDeck's udev rule (`70-masterhub.rules`, the one its own hotkeys and scrolling need) gives
   the access. Without them the dial says it can't scroll.
-- **systemd's `busctl`**, only for the dial's play / pause. Fedora and most distributions have it.
+- **systemd's `busctl`**, only for the dial's play / pause and its phone notifications. Fedora and
+  most distributions have it.
+- **KDE Connect**, only for the dial's phone notifications, which are off unless you turn them
+  on: installed on this computer, paired and connected with the phone, and the KDE Connect app on
+  the phone allowed to read its notifications. See
+  [Phone notifications](#phone-notifications-optional).
 - **ffmpeg**, only for a video as the dial's background picture. Without it everything else
   works, and the dial says that a video needs it.
 - **Internet access**, only for the dial's weather.
@@ -146,14 +154,20 @@ Put **Game dial** on the dial. It draws the whole round screen.
 - **Weather**: as HubDeck's own weather: a moving sky, the temperature and the place.
 
 The game and clock faces can have a picture, GIF or video of yours behind them (see
-[Background picture](#background-picture)). The weather keeps its own sky.
+[Background picture](#background-picture)). The weather keeps its own sky. With phone
+notifications on, a message takes the screen when it comes, and while messages wait every face
+shows how many at the top (see [Phone notifications](#phone-notifications-optional)).
 
 ### Turning and pressing
 
 | | Game stats and clock | Weather |
 |---|---|---|
-| **Turn** | The job you pick: going through the game's values (on the game face; on the clock it does nothing), the computer's volume, switching faces, scrolling the window under the mouse, or nothing. | Goes through the next 24 hours (or does the dial's usual job, if you prefer). |
+| **Turn** | The job you pick: going through the game's values (on the game face; on the clock it does nothing), the computer's volume, switching faces, going through the phone's messages, scrolling the window under the mouse, or nothing. | Goes through the next 24 hours (or does the dial's usual job, if you prefer). |
 | **Press** | The job you pick: start / stop MangoHud logging, next face, play / pause, or nothing. | Shows today, tomorrow and the next three days. It can instead open the forecast page, refresh, or do the dial's usual job. |
+
+While a phone message shows, turning goes through the messages and a press dismisses the one
+shown, whatever the dial's jobs are; while messages wait, a press shows them first (see
+[Phone notifications](#phone-notifications-optional)).
 
 A press that starts or stops the logging says which it did for a moment: "Logging on" when the log
 was not being written just before, "Logging off" when it was, and "MangoHud not found" when no
@@ -171,7 +185,7 @@ plugin runs and never moves the pointer or clicks.
 | **Face** | The face the dial starts on: Game stats, Clock or Weather. |
 | **Game stats: starts on** | The value the game face shows first: FPS, Frame time, CPU power or GPU power. |
 | **Turning goes through: FPS / Frame time / CPU power / GPU power** | Which values turning goes through, round and round. With none picked, the game face shows only the one it starts on. |
-| **Turning does** | Goes through the game values (the default), Computer volume, Switch faces, Scroll the window under the mouse, or Nothing. |
+| **Turning does** | Goes through the game values (the default), Computer volume, Switch faces, Go through messages (the phone's, with phone notifications on; "No messages" when none wait), Scroll the window under the mouse, or Nothing. |
 | **Scrolling: direction** | Up / down or left / right. |
 | **Scrolling: turning clockwise** | Scrolls up (or right), as HubDeck's own Scroll does, or the other way round. |
 | **Scrolling: wheel clicks per detent** | 1 to 10. |
@@ -195,11 +209,12 @@ plugin runs and never moves the pointer or clicks.
 | **Picture: darken** | Not at all, a little, medium (the default) or a lot, so the value and the clock read on it. A bright picture needs more. |
 | **Picture: turning the dial** | Does its usual job (the default), or zooms the picture, moves it left and right, or moves it up and down: to set the picture up. See below. |
 | **Motion** | The sky moves, the clock's ring counts seconds and a GIF or video background plays; or still pictures, which are sent to HubDeck far less often. |
+| **Phone notifications** and the three settings after it | Off unless you turn them on. See [Phone notifications](#phone-notifications-optional). |
 
 ### Background picture
 
-The game and clock faces can have a picture of yours behind them. The weather face and the volume
-ring keep their own backgrounds.
+The game and clock faces can have a picture of yours behind them. The weather face, the volume
+ring and the phone's messages keep their own backgrounds.
 
 - **Background picture**: the full path of a PNG, JPEG, GIF or WebP file, or of a video (MP4,
   MOV, WebM, MKV). A PNG or JPEG can be a photo straight from a camera or phone, up to 25 MB and
@@ -258,6 +273,70 @@ to, unpacks the video on one thread at low priority, and is stopped if it takes 
 seconds, or when the plugin ends. A video filmed with the phone upright stands upright. If
 ffmpeg is missing or can't read the file, the dial says so.
 
+## Phone notifications (optional)
+
+Phone notifications on the dial are optional and off unless you turn them on. They need
+[KDE Connect](https://kdeconnect.kde.org/) installed on this computer and paired with your phone,
+the phone connected, and the KDE Connect app on the phone allowed to read its notifications (its
+Notification sync, with the phone's notification access granted to it). Off, the plugin does
+nothing with KDE Connect at all: no `busctl`, nothing on the bus.
+
+Turn them on with the dial's **Phone notifications** setting: *A new message takes the dial*.
+
+- **A new notification** from the phone takes the screen: its app and how long ago, its title
+  (often who it is from) and its text. A thin ring shows the time left before the face comes back
+  (10 seconds unless you set another).
+- **Turn** to go through all the notifications the phone has, round and round: dots show which
+  one this is, or "8 of 23" when there are more than seven.
+- **Press** to dismiss the one shown, on the phone too. One the phone won't let go (music playing,
+  a download under way) says "The phone keeps this one" and stays.
+- **Back to the face**: after the time set, untouched, the face comes back. While messages wait,
+  the game, clock and weather faces (and "No game logging") show how many, e.g. "2 new", at the top.
+- **With messages waiting, a press shows them first**, the newest first, instead of the dial's own
+  job: it doesn't start or stop the logging, go to the next face or play / pause until none wait.
+  (A place still to be picked on the weather face comes first.) With **Turning does** set to *Go
+  through messages*, turning the game or clock face shows them too, the newest first, and says
+  "No messages" when none wait.
+- **The dial holds exactly what the phone still has**: a notification cleared on the phone leaves
+  the dial.
+
+While a message shows, turning goes through the messages and a press dismisses, whatever
+**Turning does**, **Pressing does** and **Picture: turning the dial** are set to: the volume, the
+game's value, the face and the picture stay as they are, and the logging is not started or
+stopped. The message is drawn on the dial's own background, not over your picture; a GIF or video
+behind the face goes on in time without being sent, and plays on where it is when the face comes
+back.
+
+If KDE Connect isn't running, or the phone isn't connected, the dial works as it does with
+notifications off, and says so once, for five seconds: "KDE Connect not found" or "No phone
+connected" (and in HubDeck's log). It notices at once when KDE Connect starts or a phone comes,
+and looks again every minute in case it missed it.
+
+| Setting | What it does |
+|---|---|
+| **Phone notifications (optional: needs KDE Connect installed and paired)** | Off (the default), or *A new message takes the dial*. |
+| **Phone notifications: phone** | The phone's name as KDE Connect shows it, or its id; blank for the first one connected. |
+| **Phone notifications: from these apps** | Only these apps' notifications take the dial and count in the badge, e.g. `Messages, WhatsApp, Discord`; part of a name will do (`whats`). Blank for all. |
+| **Phone notifications: back to the face after (seconds)** | 10 unless you set another, 3 to 120. |
+
+What it does not do: **only the phone's notifications are shown.** Calls (KDE Connect's "incoming
+call" and "missed call"), the phone's battery and signal, its media volume, ringing the phone,
+texts (SMS), the clipboard and away mode are not in this plugin: use the KDE Connect plugin,
+[hubdeck-kdeconnect](https://github.com/CatJak/hubdeck-kdeconnect), for those. KDE Connect's own
+call alerts are left out; if the phone sends a notification about a call (some phone apps post
+one for a missed call), it shows as any other notification. It can't reply to a message.
+
+Limits:
+
+- **What the phone doesn't send, the dial can't show.** Which apps' notifications KDE Connect
+  sends is set in the KDE Connect app on the phone.
+- **The messages are shown on the deck as they are**: anyone who can see the dial can read them.
+  They are kept in memory only, never written to a file, and the debug log never has their
+  words, apps, who they are from or the phone's name.
+- **One phone per dial.** Two dials can follow two phones.
+- **Turning it on may start KDE Connect.** The plugin asks the KDE Connect daemon on the session
+  bus; where KDE Connect is installed but not running, the bus may start it for that.
+
 ## Limits
 
 - **Don't bind a double press next to the plugin's actions.** HubDeck (0.2.5) never runs a double
@@ -292,7 +371,8 @@ ffmpeg is missing or can't read the file, the dial says so.
   lossless JPEG. Such a file goes to HubDeck as it is when it is small enough for that (500 KB,
   4 million pixels), and HubDeck may draw it wrong; a bigger one is refused. Save it as an
   ordinary JPEG or a PNG.
-- Not in this version yet: phone notifications on the dial.
+- **Of the phone, only its notifications.** Calls, the battery, media and texts are the KDE
+  Connect plugin's: see [Phone notifications](#phone-notifications-optional).
 
 ## If something doesn't work
 
@@ -341,21 +421,31 @@ ffmpeg is missing or can't read the file, the dial says so.
    No restart is needed: the plugin notices the file within a few seconds, and `debug.log` then
    starts with a line "debug log switched on" and the plugin's version. The log records what
    HubDeck sent and what the plugin did with it: events, the settings' choices and counts, and
-   what became of the background picture (its size, or why it isn't shown), never folders,
-   cities, game names or the picture's path. While it is on it also notes, when it starts and
-   every ten minutes, how much memory and processor the plugin and HubDeck take, how many
-   pictures were sent to HubDeck, and whether a moving picture is playing: the lines with
-   `memory:`. Delete the file to turn it off. (`debug.log` is emptied when it passes 1 MB.)
+   what became of the background picture (its size, or why it isn't shown), and how many
+   phones and notifications KDE Connect has; never folders, cities, game names, the picture's
+   path, the phone's name, or the notifications' words, apps or senders. While it is on it also
+   notes, when it starts and every ten minutes, how much memory and processor the plugin and
+   HubDeck take, how many pictures were sent to HubDeck, and whether a moving picture is playing:
+   the lines with `memory:`. Delete the file to turn it off. (`debug.log` is emptied when it
+   passes 1 MB.)
+
+6. If the phone's notifications don't come, check that KDE Connect sees the phone, connected (it
+   should say "paired and reachable"), and that the phone's notifications reach this computer:
+   KDE Connect shows them on the desktop too, unless you turned that off.
+
+   ```bash
+   kdeconnect-cli -a
+   ```
 
 Please include that log when you open an issue.
 
 ## Testing on your deck
 
-The plugin's automated tests (see [Tests](#tests)) run it against a fake HubDeck, fake logs and a
-fake MangoHud socket, not a real deck or a real game. This is what to try on the real thing, what
-you should see, and what to collect when you don't. For any step that fails, turn on the debug log
-first (step 5 of [If something doesn't work](#if-something-doesnt-work)), do the step again, and
-keep `debug.log`.
+The plugin's automated tests (see [Tests](#tests)) run it against a fake HubDeck, fake logs, a
+fake MangoHud socket and a fake KDE Connect, not a real deck, a real game or a real phone. This is
+what to try on the real thing, what you should see, and what to collect when you don't. For any
+step that fails, turn on the debug log first (step 5 of
+[If something doesn't work](#if-something-doesnt-work)), do the step again, and keep `debug.log`.
 
 Set MangoHud up as above, with `output_folder=~/mangologs`, `log_interval=100` and
 `control=mangohud-%p`, and without `autostart_log`.
@@ -416,6 +506,38 @@ Set MangoHud up as above, with `output_folder=~/mangologs`, `log_interval=100` a
     file or it took too long, collect the debug log's lines with `background picture` and
     `ffmpeg -i` of the file.
 
+The phone's notifications (see [Phone notifications](#phone-notifications-optional)). Their
+debug log lines (`phone notifications:` and `message` in them) have counts only, never the
+messages' words, so the log can be shared.
+
+16. **Notifications off, as they come.** Leave **Phone notifications** Off and do the steps above:
+    nothing changes. While the dial shows, run `pgrep -af busctl`: no line of this plugin's, which
+    would be a `busctl --user --json=short monitor` with `org.kde.kdeconnect` in it. (If you also
+    use the KDE Connect plugin, its own such line is there: then turn on the debug log, and its
+    `memory:` lines say "other programs it started: 0", unless the dial is scrolling or reading a
+    video.) If it is there, collect the `pgrep -af busctl` output and the debug log.
+17. **Turning them on.** Check that `kdeconnect-cli -a` lists the phone as paired and reachable.
+    Set **Phone notifications** to *A new message takes the dial*: the dial goes on showing the
+    game, and `pgrep -af busctl` now shows one `monitor` line. If the dial says "KDE Connect not
+    found" or "No phone connected", collect `kdeconnect-cli -a` and the plugin's lines in
+    HubDeck's log.
+18. **A message during a game.** With a game running and logging, have someone send you a message
+    (or send one from another app). As the phone shows it, the dial shows its app, title and text,
+    with a thin ring running down; ten seconds later the game face is back, its FPS still coming,
+    with "1 new" at the top. If nothing comes, note whether the phone showed the notification and
+    whether KDE Connect showed it on the desktop, and collect the debug log.
+19. **Going through and dismissing.** Get two or three messages. Press the dial while it shows
+    "N new": the newest shows, and the logging is not stopped. Turn: the others, with a dot for
+    each. Press: the one shown goes, from the phone too. A notification the phone keeps (music
+    playing) says "The phone keeps this one". Clear one on the phone: it leaves the dial.
+20. **Only some apps.** Set **Phone notifications: from these apps** to one app, e.g. `whatsapp`:
+    other apps' messages no longer take the dial or count in "N new".
+21. **The phone going away.** Turn off the phone's Wi-Fi: once KDE Connect notices, which can take
+    a while, "N new" goes, and the dial says "No phone connected" (the first time only). Turn it
+    on: "N new" comes back once KDE Connect has the phone again.
+22. **Turning them off.** Set **Phone notifications** back to Off: `pgrep -af busctl` shows no line
+    of the plugin's any more.
+
 ## How it works
 
 `plugin.js` talks to HubDeck over a local WebSocket (see HubDeck's
@@ -424,9 +546,10 @@ its controls is on screen it reads, once a second, the newest MangoHud log in ea
 controls name, once per folder however many controls show it; with none on screen it reads no logs
 and draws nothing (it only looks for the debug log's file every few seconds).
 A dial whose face moves (the sky, the clock's seconds) is drawn again five times a second while it
-shows that face. A GIF or video behind a face has a timer of its own, which sends the dial the next
-picture when it is due, ten a second at most; the game's value and the clock are drawn over the
-next picture rather than as a picture of their own. With no dial on screen that timer stops too.
+shows that face, and so is one that shows a phone message (its ring of time left). A GIF or video
+behind a face has a timer of its own, which sends the dial the next picture when it is due, ten a
+second at most; the game's value and the clock are drawn over the next picture rather than as a
+picture of their own. With no dial on screen that timer stops too.
 
 `picture.js` reads a background picture's kind and size from the file's first bytes. A PNG or JPEG
 is read into pixels by `png.js` and `jpeg.js` (the plugin's own readers: Node's zlib and nothing
@@ -451,6 +574,19 @@ times vary.) CPU and GPU power are the newest row's.
 A press finds MangoHud's control sockets in `/proc/net/unix` (Linux abstract sockets, `@mangohud-`
 and a process id) and sends each `:logging;`, which starts or stops the logging.
 
+With phone notifications on, the plugin talks to the KDE Connect daemon (kdeconnectd) over the
+D-Bus session bus with `busctl`, as the KDE Connect plugin does: it lists the phones connected
+(`deviceNames`), reads the notifications a phone has (`activeNotifications`, and each one's app,
+title, text and whether it can be dismissed) and dismisses the one shown when you press. A
+`busctl monitor` hears KDE Connect's signals (a notification posted, updated or removed, a phone
+coming or going, KDE Connect starting or quitting), so nothing is asked over and over; the phones
+are looked at again once a minute too, in case a change went unannounced. A notification updated
+many times a second (a download's progress) is read a few times a second at most. The monitor
+is started through `setpriv --pdeathsig`, so that it ends with the plugin even when HubDeck ends
+the plugin by killing it; without setpriv, busctl is started as it is and stopped when the plugin
+quits. The first dial with notifications on starts all this and the last one to leave stops it;
+with none on, there is none of it. The notifications are kept in memory only.
+
 `dial.js` draws the dial's screen as SVG, fitting text to the round screen with the letter widths
 in `metrics.js`. Scrolling is done by `scroll.py`, which `scroll.js` starts on the first turn that
 scrolls: Node can't make a uinput device, Python can with its standard library. The weather comes
@@ -470,6 +606,18 @@ ffmpeg, and without one the steps that play a video are skipped. The tests need 
 scrolling) and no MangoHud running on the computer: they would press it, so they stop and say so
 if one is.
 
+`test/phone.mjs` tries the dial's phone notifications: the plugin against the fake KDE Connect
+daemon of the KDE Connect plugin's tests (`test/mock-kdeconnect.py`, a Python program that plays
+a phone named "Pixel"), with the computer's own `busctl`, each call recorded by
+`test/phone-bin/busctl`. They run on a session bus of their own, which they start with
+`dbus-run-session`, so they need no phone and never reach a KDE Connect of yours. They need
+`dbus-run-session` (the `dbus` package), `busctl`, Python 3 and dbus-next, and stop and say so
+without them. dbus-next is the distribution's `python3-dbus-next` package where it has one, or:
+
+```bash
+pip install dbus-next
+```
+
 ```bash
 npm install
 ```
@@ -481,8 +629,9 @@ npm test
 ## Credits
 
 The dial's drawing, the font metrics, scrolling, the weather, the clock and the background
-picture (the PNG, JPEG and GIF readers, the shrinking and the video through ffmpeg) come from the
-same author's HubDeck plugin for KDE Connect,
+picture (the PNG, JPEG and GIF readers, the shrinking and the video through ffmpeg), and the phone
+notifications (talking to KDE Connect, the messages on the dial, and the fake KDE Connect daemon
+the tests use) come from the same author's HubDeck plugin for KDE Connect,
 [hubdeck-kdeconnect](https://github.com/CatJak/hubdeck-kdeconnect).
 
 ## License

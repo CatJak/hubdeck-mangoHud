@@ -1,14 +1,16 @@
 // HubDeck plugin for MangoHud: a game's FPS, frame time, CPU power or GPU power on a deck key,
 // and the Game dial (see below), which shows them on the round screen with the clock and the
-// weather, over a picture, GIF or video of yours if you like.
+// weather, over a picture, GIF or video of yours if you like, and, if it is turned on, the phone's
+// notifications as they come, through KDE Connect.
 //
 // Reads the log MangoHud writes while it logs (mangohud.js), once a second while a control of the
-// plugin is on screen, and starts or stops the logging through MangoHud's control socket. Needs
-// Node 22 or later; no packages. See README.md.
+// plugin is on screen, and starts or stops the logging through MangoHud's control socket. Talks to
+// the KDE Connect daemon over the D-Bus session bus with `busctl`, only while a dial on screen has
+// phone notifications on. Needs Node 22 or later; no packages. See README.md.
 
 "use strict";
 
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } = require("node:fs");
 const { readFile, stat } = require("node:fs/promises");
 const { homedir } = require("node:os");
@@ -21,7 +23,7 @@ const pictures = require("./picture.js");
 const videos = require("./video.js");
 const scrolling = require("./scroll.js");
 
-process.on("exit", () => (videos.stop(), scrolling.stop())); // an ffmpeg at work on a video does not outlive the plugin
+process.on("exit", () => (videos.stop(), scrolling.stop(), stopMonitor())); // an ffmpeg at work on a video, or the watch on KDE Connect, does not outlive the plugin
 
 /** Where the picked weather places, the pictures' framing and the debug log are kept. */
 const STATE_DIR = process.env.MANGOHUD_STATE_DIR || __dirname;
@@ -141,11 +143,15 @@ async function press(context, { settings }) {
 // shows today, tomorrow and three days. A press starts or stops MangoHud's logging, or does
 // another job. The game and clock faces can have a picture, GIF or video behind them (see the
 // dial's background picture, below).
+// With phone notifications on (they are off unless picked), a new message from the phone takes
+// the screen: turning goes through the messages, a press dismisses the one shown, and after a
+// while untouched the face comes back. The dial holds exactly the notifications the phone still
+// has (see the phone's notifications, below).
 
 const FACES = ["stat", "clock", "weather"];
 /** How often a dial whose face moves is looked at again: the weather's sky moves at this pace. */
 const DIAL_EVERY = 200;
-/** context -> { face, value, overlay: { uri, until }, view, pick, framing: { what, until } } */
+/** context -> { face, value, mode: "idle" | "message", index, touched, overlay: { uri, until }, view, pick, framing: { what, until } } */
 const dials = new Map();
 /** context -> the picture last sent */
 const dialShown = new Map();
@@ -155,11 +161,24 @@ const FULL = { fps: ["fpsmax", 144], frametime: ["frametimemax", 33], cpu_power:
 function dialOf(context, settings) {
   if (!dials.has(context)) {
     const face = FACES.indexOf(settings?.face ?? "stat");
-    dials.set(context, { face: face < 0 ? 0 : face, value: valueOf(settings), overlay: null, view: { hour: 0, mode: 0 }, pick: 0, framing: null });
+    dials.set(context, { face: face < 0 ? 0 : face, value: valueOf(settings), mode: "idle", index: 0, touched: 0, overlay: null, view: { hour: 0, mode: 0 }, pick: 0, framing: null });
   }
   return dials.get(context);
 }
 
+/** Does this dial show the phone's notifications? Off unless picked: then nothing is asked of KDE Connect for it. */
+const messagesOn = (settings) => settings?.messages === "on";
+
+/** The phone whose notifications this dial shows: its id, or null (none connected, or notifications off). */
+const phoneOf = (settings) => (messagesOn(settings) ? resolve(settings) : null);
+
+/** The phone's notifications this dial shows, oldest first. */
+function dialNotes(p, settings) {
+  const apps = String(settings?.apps ?? "").split(",").map((a) => a.trim().toLowerCase()).filter(Boolean);
+  return [...(p?.notes ?? [])].filter(([, n]) => !apps.length || apps.some((a) => String(n.appName).toLowerCase().includes(a)));
+}
+
+const popupMs = (settings) => Math.max(3, Number(settings?.popup ?? 10) || 10) * 1000;
 const moves = (settings) => (settings?.motion ?? "yes") !== "no";
 
 /** The values turning goes through: those picked, or only the one the face starts on when none is. */
@@ -185,13 +204,14 @@ function stepValue(value, way, cycle) {
   return value;
 }
 
-function statFace(d, settings) {
+/** `waiting`: the phone's messages waiting, as a badge. */
+function statFace(d, settings, waiting = 0) {
   const game = gameOf(settings);
   const cycle = cycleOf(settings);
   const v = game.values?.[d.value];
   return draw.stat(
     { live: game.live, program: game.program, text: mangohud.shown(d.value, v), label: mangohud.label(d.value), fill: Number.isFinite(v) ? v / fullAt(settings, d.value) : 0 },
-    { index: cycle.indexOf(d.value), count: cycle.length },
+    { index: cycle.indexOf(d.value), count: cycle.length, waiting },
   );
 }
 
@@ -200,8 +220,21 @@ function dialPicture(context, { settings }) {
   const now = Date.now();
   if (d.overlay && d.overlay.until > now) return d.overlay.uri;
   dress(settings);
+  const id = phoneOf(settings);
+  const p = id ? phone(id) : null;
+  const notes = dialNotes(p, settings);
+  const stays = popupMs(settings);
+  if (d.mode === "message" && notes.length && now - d.touched < stays) {
+    d.index = Math.min(Math.max(0, d.index), notes.length - 1);
+    // the ring of time left moves in half-second steps
+    const left = 1 - (Math.floor((now - d.touched) / 500) * 500) / stays;
+    return draw.message(notes[d.index][1], d.index, notes.length, { left, now });
+  }
+  if (d.mode !== "idle") debug(`dial ${context}: mode ${d.mode} -> idle (${notes.length ? `shown ${Math.round((now - d.touched) / 1000)} s of ${stays / 1000}` : "no messages left"})`);
+  d.mode = "idle";
   // the picture being zoomed or moved: shown as it sits, for a moment after the last turn
   if (d.framing && d.framing.until > now && FACES[d.face] !== "weather") return draw.framing(d.framing.what);
+  const waiting = notes.length;
   switch (FACES[d.face]) {
     case "weather": {
       const w = weatherFor(settings);
@@ -209,13 +242,13 @@ function dialPicture(context, { settings }) {
         d.pick = Math.min(d.pick, w.choose.length - 1);
         return draw.places(w.typed, w.choose[d.pick], d.pick, w.choose.length);
       }
-      if (!w.current) return draw.weatherNote(w.error);
-      return draw.scene(w, d.view, moves(settings) ? (Math.round(now / DIAL_EVERY) * DIAL_EVERY) / 1000 % 3600 : 0.4);
+      if (!w.current) return draw.weatherNote(w.error, { waiting });
+      return draw.scene(w, d.view, moves(settings) ? (Math.round(now / DIAL_EVERY) * DIAL_EVERY) / 1000 % 3600 : 0.4, { waiting });
     }
     case "clock":
-      return draw.clock(new Date(now), { seconds: moves(settings), hour12: settings?.clock === "12" ? true : settings?.clock === "24" ? false : undefined });
+      return draw.clock(new Date(now), { waiting, seconds: moves(settings), hour12: settings?.clock === "12" ? true : settings?.clock === "24" ? false : undefined });
     default:
-      return statFace(d, settings);
+      return statFace(d, settings, waiting);
   }
 }
 
@@ -242,6 +275,24 @@ function dialOverlay(context, picture, ms = 1500) {
   setTimeout(() => renderDial(context), ms + 20); // the face again on time, between two looks
 }
 
+/** The dials on screen that show this phone's notifications. */
+function* dialsOf(id) {
+  for (const [context, control] of controls) if (control.action === "dial" && phoneOf(control.settings) === id) yield [context, control];
+}
+
+/** A new notification arrived: dials that show its app switch to it. */
+function dialsOnNew(id, noteId) {
+  for (const [context, { settings }] of dialsOf(id)) {
+    const notes = dialNotes(phone(id), settings);
+    const at = notes.findIndex(([n]) => n === noteId);
+    if (at < 0) continue;
+    debug(`dial ${context}: a new message takes it (${at + 1} of ${notes.length})`);
+    Object.assign(dialOf(context, settings), { mode: "message", index: at, touched: Date.now(), overlay: null });
+    renderDial(context);
+  }
+  lookAgain(); // a message's ring of time left moves, and it ends on time
+}
+
 const around = (i, n) => ((i % n) + n) % n;
 
 async function dialTurn(context, control, ticks) {
@@ -257,6 +308,15 @@ async function dialTurned(context, { settings }, ticks) {
   if (!ticks) return;
   const d = dialOf(context, settings);
   dress(settings);
+  const id = phoneOf(settings);
+  const p = id ? phone(id) : null;
+  const notes = dialNotes(p, settings);
+  // a message on the screen: turning goes through the messages, whatever else it does
+  if (d.mode === "message" && notes.length) {
+    d.index = around(d.index + Math.sign(ticks), notes.length);
+    d.touched = Date.now();
+    return renderDial(context);
+  }
   if (FACES[d.face] === "weather") {
     const w = weatherFor(settings);
     if (w.choose) {
@@ -290,6 +350,11 @@ async function dialTurned(context, { settings }, ticks) {
       d.view = { hour: 0, mode: 0 };
       renderDial(context);
       return lookAgain(); // a face that moves is looked at more often
+    case "messages":
+      if (!notes.length) return dialOverlay(context, () => draw.notice("No messages"));
+      Object.assign(d, { mode: "message", index: notes.length - 1, touched: Date.now() });
+      renderDial(context);
+      return lookAgain(); // a message is looked at more often
   }
 }
 
@@ -343,11 +408,31 @@ async function dialPress(context, control) {
 async function dialPressed(context, { settings }) {
   const d = dialOf(context, settings);
   dress(settings);
+  const id = phoneOf(settings);
+  const p = id ? phone(id) : null;
+  const notes = dialNotes(p, settings);
   try {
+    if (d.mode === "message" && notes.length) {
+      const [noteId, note] = notes[Math.min(d.index, notes.length - 1)];
+      debug(`dial ${context}: press dismisses message ${Math.min(d.index, notes.length - 1) + 1} of ${notes.length} (dismissable: ${!!note.dismissable})`);
+      if (!note.dismissable) return dialOverlay(context, () => draw.notice("The phone keeps this one"));
+      await call(`${devicePath(id, "notifications")}/${noteId}`, `${IFACE}.notifications.notification`, "dismiss");
+      phone(id).notes.delete(noteId);
+      d.touched = Date.now();
+      d.index = Math.max(0, d.index - 1);
+      return renderAll();
+    }
     // a place to pick comes first: there is no weather to show until then
     if (FACES[d.face] === "weather" && weatherFor(settings).choose) {
       debug(`dial ${context}: press picks a place`);
       return void weatherPress(context, d, settings);
+    }
+    // messages waiting: a press shows them, newest first
+    if (notes.length) {
+      debug(`dial ${context}: press shows the messages (${notes.length})`);
+      Object.assign(d, { mode: "message", index: notes.length - 1, touched: Date.now() });
+      renderDial(context);
+      return lookAgain(); // a message is looked at more often
     }
     if (FACES[d.face] === "weather" && weatherPress(context, d, settings)) return void debug(`dial ${context}: press handled by the weather face`);
     debug(`dial ${context}: press does its own job (${String(settings?.press ?? "logging").slice(0, 20)})`);
@@ -584,7 +669,8 @@ function playMoving() {
     const moving = pictureFiles.get(pictureFile(control.settings))?.picture?.moving;
     if (!moving) continue;
     if (!moved.has(moving)) moved.set(moving, moveOn(moving, now));
-    if (moved.get(moving)) renderDial(context);
+    // a message shown in its place: the picture goes on in time, unseen; the message is drawn at the look
+    if (moved.get(moving) && dials.get(context)?.mode !== "message") renderDial(context);
     next = Math.min(next, moving.until);
   }
   if (next < Infinity) movingTimer = setTimeout(playMoving, Math.max(1, next - Date.now()));
@@ -888,26 +974,308 @@ async function fetchJson(url) {
   return r.json();
 }
 
+// ---------- the phone's notifications, from KDE Connect (optional) ----------
+//
+// As the KDE Connect plugin gets them: from the KDE Connect daemon (kdeconnectd) over the D-Bus
+// session bus, with `busctl`. Only while a dial on screen has phone notifications on: the first
+// such dial starts the watch, a `busctl monitor` for the daemon's signals and a look at the phones
+// every minute, and the last one to leave stops it. With none on, nothing here runs: no busctl, no
+// timer. KDE Connect missing or no phone connected: said once in HubDeck's log and on each such
+// dial, looked at again each minute and whenever KDE Connect starts or a phone comes.
+// Only the notifications: calls, the battery, media and texts are the KDE Connect plugin's.
+
+const SERVICE = "org.kde.kdeconnect";
+const ROOT = "/modules/kdeconnect";
+const IFACE = "org.kde.kdeconnect.device";
+const PHONES_EVERY = 60_000;
+
+/** Calls a method; resolves with the reply's values (an array). */
+async function call(path, iface, member, signature = "", ...args) {
+  const sig = signature ? [signature, ...args.map(String)] : [];
+  const out = await run("busctl", ["--user", "--json=short", "call", SERVICE, path, iface, member, ...sig]);
+  return out.trim() ? JSON.parse(out).data : [];
+}
+
+/** Reads properties; resolves with { name: value }. */
+async function props(path, iface, ...names) {
+  const out = await run("busctl", ["--user", "--json=short", "get-property", SERVICE, path, iface, ...names]);
+  const values = out.trim().split("\n").map((l) => JSON.parse(l).data);
+  return Object.fromEntries(names.map((n, i) => [n, values[i]]));
+}
+
+const devicePath = (id, plugin = "") => `${ROOT}/devices/${id}${plugin ? "/" + plugin : ""}`;
+
+/** id -> name of the paired phones that are connected now. */
+let phones = new Map();
+/** id -> { notes } */
+const known = new Map();
+/** True once KDE Connect has answered, false when it did not; null while it was not asked yet. */
+let daemonUp = null;
+/** Is KDE Connect watched: does a dial on screen show the phone's notifications? */
+let watching = false;
+/** The look at the phones every minute, while watching. */
+let phonesTimer = null;
+
+function phone(id) {
+  if (!known.has(id)) known.set(id, { notes: new Map() });
+  return known.get(id);
+}
+
+/** The phone a control means: by name or id, or the first connected one when blank. */
+function resolve(settings) {
+  const wanted = String(settings?.phone ?? "").trim().toLowerCase();
+  if (!wanted) return phones.keys().next().value ?? null;
+  for (const [id, name] of phones) if (name.toLowerCase() === wanted || id.toLowerCase() === wanted) return id;
+  return null;
+}
+
+async function refreshPhones() {
+  if (!watching) return; // the watch was stopped meanwhile
+  try {
+    const [names] = await call(ROOT, "org.kde.kdeconnect.daemon", "deviceNames", "bb", true, true);
+    phones = new Map(Object.entries(names ?? {}));
+    daemonUp = true;
+  } catch (e) {
+    if (phones.size) log(`KDE Connect not reachable: ${e.message}`);
+    else logOnce(`phone notifications: KDE Connect not reachable: ${e.message}`);
+    phones = new Map();
+    daemonUp = false;
+  }
+  if (!watching) return void (phones = new Map());
+  await Promise.all([...phones.keys()].map(loadNotes));
+  debug(`phone notifications: KDE Connect ${daemonUp ? "answers" : "does not answer"}; ${phones.size} phone(s) connected, ${[...phones.keys()].reduce((n, id) => n + phone(id).notes.size, 0)} notification(s)`);
+  renderAll();
+  sayPhoneProblems();
+}
+
+/** "<context> <what>": what was said on a dial about KDE Connect or its phone; each is said once. */
+const phoneSaid = new Set();
+
+/** Says on each dial that shows the phone's notifications, once, that KDE Connect or the phone is missing. */
+function sayPhoneProblems() {
+  if (daemonUp === null) return; // not known yet
+  for (const [context, { action, settings }] of controls) {
+    if (action !== "dial" || !messagesOn(settings)) continue;
+    const why = !daemonUp ? "KDE Connect not found" : resolve(settings) ? "" : "No phone connected";
+    if (!why || phoneSaid.has(`${context} ${why}`)) continue;
+    if (phoneSaid.size >= 200) phoneSaid.clear(); // not a list that grows for ever
+    phoneSaid.add(`${context} ${why}`);
+    logOnce(`phone notifications: ${why}`);
+    debug(`dial ${context}: says ${why === "No phone connected" ? "no phone is connected" : "KDE Connect is not found"}`);
+    dialOf(context, settings);
+    dialOverlay(context, () => draw.notice(why), 5000);
+  }
+}
+
+/** `fresh`: it arrived just now, so its age is known. */
+async function loadNote(id, noteId, fresh = false) {
+  try {
+    const p = await props(`${devicePath(id, "notifications")}/${noteId}`, `${IFACE}.notifications.notification`, "appName", "title", "text", "dismissable");
+    const notes = phone(id).notes;
+    const old = notes.get(noteId);
+    notes.delete(noteId); // re-inserted last: the newest is last
+    notes.set(noteId, { ...p, at: old ? old.at : fresh ? Date.now() : null });
+  } catch (e) {
+    logOnce(`notification ${noteId}: ${e.message}`);
+    phone(id).notes.delete(noteId);
+  }
+}
+
+/** "id/noteId" -> { timer, posted }: notifications that changed and are read in a moment. */
+const noteReads = new Map();
+/**
+ * Changed notifications are read one at a time, in the order they were announced: two read at
+ * once can be answered the other way round, and the one answered last would pass for the newest.
+ */
+let noteQueue = Promise.resolve();
+
+/**
+ * A notification was posted or updated. An app that updates one many times a second (a download's
+ * progress) is read once it pauses, or a few times a second at most, not once per update.
+ */
+function noteChanged(id, noteId, posted) {
+  const key = `${id}/${noteId}`;
+  const waiting = noteReads.get(key);
+  if (waiting) {
+    waiting.posted ||= posted;
+    return;
+  }
+  const read = { posted };
+  noteReads.set(key, read);
+  setTimeout(async () => {
+    noteReads.delete(key);
+    if (!watching) return; // the watch was stopped meanwhile
+    await (noteQueue = noteQueue.then(() => loadNote(id, noteId, read.posted)));
+    renderAll();
+    if (read.posted && phone(id).notes.has(noteId)) dialsOnNew(id, noteId);
+  }, 150);
+}
+
+async function loadNotes(id) {
+  try {
+    const [ids] = await call(devicePath(id, "notifications"), `${IFACE}.notifications`, "activeNotifications");
+    const notes = phone(id).notes;
+    for (const n of [...notes.keys()]) if (!ids.includes(n)) notes.delete(n);
+    for (const n of ids) if (watching && !notes.has(n)) await loadNote(id, n);
+  } catch (e) {
+    logOnce(`notifications of ${phones.get(id) ?? id}: ${e.message}`);
+    phone(id).notes.clear();
+  }
+}
+
+/** The `busctl monitor` that hears the daemon's signals, while watching; null when none runs. */
+let monitor = null;
+/** The timer that starts it again after it ended. */
+let monitorTimer = null;
+/**
+ * The monitor is started through setpriv, which has Linux stop it when the plugin ends however
+ * it ends: HubDeck ends a plugin by killing it, and a busctl left behind would wait on the bus
+ * for good. Without setpriv, or one that can't do that, busctl is started as it is.
+ */
+let withSetpriv = true;
+
+function startMonitor() {
+  clearTimeout(monitorTimer);
+  monitorTimer = null;
+  if (!watching || monitor) return;
+  const matches = [
+    `type='signal',sender='${SERVICE}',path_namespace='${ROOT}'`,
+    // KDE Connect started, quit or restarted
+    `type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${SERVICE}'`,
+  ];
+  const args = ["--user", "--json=short", "monitor", ...matches.map((m) => `--match=${m}`)];
+  const viaSetpriv = withSetpriv;
+  const child = viaSetpriv ? spawn("setpriv", ["--pdeathsig", "TERM", "--", "busctl", ...args], { stdio: ["ignore", "pipe", "pipe"] }) : spawn("busctl", args, { stdio: ["ignore", "pipe", "pipe"] });
+  monitor = child;
+  const began = Date.now();
+  let buffer = "";
+  let unusable = false; // setpriv is missing, or can't do it
+  child.stdout.setEncoding("utf8"); // a letter split between two reads stays whole
+  child.stdout.on("data", (chunk) => {
+    if (monitor !== child) return; // stopped: what it still had to say is not wanted
+    buffer += chunk;
+    let nl;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line.startsWith("{")) continue;
+      try {
+        onBusMessage(JSON.parse(line));
+      } catch (e) {
+        log(`bus message: ${e.message}`);
+      }
+    }
+  });
+  child.stderr.on("data", (d) => {
+    const said = String(d).trim();
+    if (viaSetpriv && said.startsWith("setpriv: failed to execute")) logOnce(`cannot run busctl: ${said}`);
+    else if (viaSetpriv && said.startsWith("setpriv:")) unusable = true;
+    else logOnce(`busctl monitor: ${said}`);
+  });
+  child.on("error", (e) => {
+    if (viaSetpriv && e.code === "ENOENT") unusable = true;
+    else logOnce(`cannot run busctl: ${e.message}`);
+  });
+  child.on("close", () => {
+    if (monitor !== child) return; // stopped on purpose
+    monitor = null;
+    // a monitor that ran a while (the bus restarted) is started again soon; one that could not
+    // run at all (no busctl, no session bus) every half minute, not over and over
+    let wait = Date.now() - began < 10_000 ? 30_000 : 3000;
+    // no setpriv here, or one that can't do it: busctl as it is, now
+    if (unusable) [withSetpriv, wait] = [false, 0];
+    if (watching) monitorTimer = setTimeout(startMonitor, wait);
+  });
+}
+
+/** Stops the monitor, and its being started again. */
+function stopMonitor() {
+  clearTimeout(monitorTimer);
+  monitorTimer = null;
+  const child = monitor;
+  monitor = null;
+  child?.kill();
+}
+
+function onBusMessage(m) {
+  const data = m.payload?.data ?? [];
+  if (m.type !== "signal") return;
+  if (m.member === "NameOwnerChanged") return void refreshPhones();
+  const [, id, plugin, noteId] = (m.path ?? "").match(/^\/modules\/kdeconnect\/devices\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?$/) ?? [];
+  switch (m.member) {
+    case "deviceListChanged":
+    case "deviceVisibilityChanged":
+    case "deviceAdded":
+    case "deviceRemoved":
+    case "reachableChanged":
+    case "pairStateChanged":
+    case "pluginsChanged":
+      return void refreshPhones();
+  }
+  if (!id) return;
+  // of the phone's plugins only its notifications: a call (telephony), the battery, media and the
+  // rest are left to the KDE Connect plugin
+  if (plugin === "notifications" && !noteId) {
+    const notes = phone(id).notes;
+    if (m.member === "notificationPosted" || m.member === "notificationUpdated") {
+      if (typeof data[0] === "string") noteChanged(id, data[0], m.member === "notificationPosted");
+      return;
+    }
+    if (m.member === "notificationRemoved") notes.delete(data[0]);
+    if (m.member === "allNotificationsRemoved") notes.clear();
+  } else {
+    return;
+  }
+  renderAll();
+}
+
+/**
+ * Starts watching KDE Connect when a dial on screen has phone notifications on, and stops when
+ * none has: called whenever the controls on screen or their settings change.
+ */
+function watchPhones() {
+  const wanted = [...controls.values()].some((c) => c.action === "dial" && messagesOn(c.settings));
+  if (wanted === watching) return;
+  watching = wanted;
+  if (wanted) {
+    debug("phone notifications: a dial shows them; KDE Connect is watched");
+    startMonitor();
+    refreshPhones();
+    phonesTimer = setInterval(refreshPhones, PHONES_EVERY); // in case a change went unannounced
+    return;
+  }
+  debug("phone notifications: no dial shows them; KDE Connect is not watched");
+  clearInterval(phonesTimer);
+  phonesTimer = null;
+  stopMonitor();
+  // what was known is old by the time a dial wants it again
+  phones = new Map();
+  known.clear();
+  daemonUp = null;
+}
+
 // ---------- the pace ----------
 //
 // Once a second the logs are read again and every control drawn again; a dial whose face moves
 // (the weather's sky, the clock's ring of seconds) is drawn again every DIAL_EVERY while it shows
-// that face, and so is a dial whose picture is being zoomed or moved, with the logs still read
-// once a second. A moving picture (a GIF, a video) has a clock of its own, playMoving, which draws
-// the dial when the picture's next one is due: a dial that plays one is drawn then, with what
-// changed meanwhile (the game's value, the clock), and not at the look, so it is sent no more
-// pictures than its moving picture makes, ten a second at most. With no control of the plugin on
-// screen nothing runs.
+// that face, and so is a dial whose picture is being zoomed or moved or that shows a phone's
+// message, with the logs still read once a second. A moving picture (a GIF, a video) has a clock
+// of its own, playMoving, which draws the dial when the picture's next one is due: a dial that
+// plays one is drawn then, with what changed meanwhile (the game's value, the clock), and not at
+// the look, so it is sent no more pictures than its moving picture makes, ten a second at most.
+// While a message is shown in its place, its pictures go on in time but none is sent: the message
+// has none behind it. With no control of the plugin on screen nothing runs.
 
 /** { timer, due } of the next look, or null. */
 let looker = null;
 
-/** Is a dial on screen showing a face that moves, or its picture as it is being zoomed or moved? */
+/** Is a dial on screen showing a face that moves, its picture as it is being zoomed or moved, or a message? */
 function movingDial() {
   for (const [context, { action, settings }] of controls) {
     if (action !== "dial") continue;
     const d = dialOf(context, settings);
     if (d.framing && d.framing.until > Date.now()) return true;
+    if (d.mode === "message") return true; // its ring of time left, and its end, come on time
     if (!moves(settings)) continue;
     const face = FACES[d.face];
     if (face === "clock" || face === "weather") return true;
@@ -917,13 +1285,14 @@ function movingDial() {
 
 /**
  * Does a dial show a moving picture whose next picture is due within a second? It is drawn then,
- * not at the look. (Not while its picture is being zoomed or moved: that is drawn at each look.)
+ * not at the look. (Not while its picture is being zoomed or moved, or a message is shown in its
+ * place: those are drawn at each look.)
  */
 function playingSoon(context) {
   const { action, settings } = controls.get(context) ?? {};
   if (action !== "dial" || !moves(settings)) return false;
   const d = dialOf(context, settings);
-  if (FACES[d.face] === "weather" || (d.framing && d.framing.until > Date.now())) return false;
+  if (FACES[d.face] === "weather" || d.mode === "message" || (d.framing && d.framing.until > Date.now())) return false;
   const moving = pictureFiles.get(pictureFile(settings))?.picture?.moving;
   return !!moving?.until && moving.until - Date.now() <= READ_EVERY;
 }
@@ -980,7 +1349,8 @@ function log(message) {
 // the folder is looked at every few seconds, so making or deleting the file switches the log
 // while the plugin runs, and each switch is said in HubDeck's log. Every line goes to HubDeck's
 // log and to debug.log next to the remembered places. No texts from the settings (folders,
-// places, the picture's path), no game names: only events, contexts, choices and counts.
+// places, the picture's path, the phone's name), no game names, no messages, nor whom or what app
+// they are from: only events, contexts, choices and counts.
 
 /** The files that switch the log on: a file manager or an editor may add ".txt" to a new file's name. */
 const DEBUG_NAMES = ["debug", "debug.txt"];
@@ -1013,9 +1383,9 @@ function debug(message) {
 }
 
 /** The settings that are choices, not texts. */
-const DEBUG_CHOICES = ["face", "value", "turn", "press", "cycle_fps", "cycle_frametime", "cycle_cpu_power", "cycle_gpu_power", "fpsmax", "frametimemax", "cpupowermax", "gpupowermax", "scrollaxis", "scrollway", "scrollamount", "weatherturn", "weatherpress", "clock", "units", "motion", "font", "color", "intensity", "background", "darken", "adjust"];
+const DEBUG_CHOICES = ["face", "value", "turn", "press", "cycle_fps", "cycle_frametime", "cycle_cpu_power", "cycle_gpu_power", "fpsmax", "frametimemax", "cpupowermax", "gpupowermax", "scrollaxis", "scrollway", "scrollamount", "weatherturn", "weatherpress", "clock", "units", "motion", "font", "color", "intensity", "background", "darken", "adjust", "messages", "popup"];
 /** The settings that are texts: of these only whether they are filled in. */
-const DEBUG_TEXTS = ["folder", "socket", "place", "city", "picture"];
+const DEBUG_TEXTS = ["folder", "socket", "place", "city", "picture", "phone", "apps"];
 
 /** A control's settings for the debug log: the choices, and of the texts only whether they are filled in. */
 function debugSettings(settings) {
@@ -1034,7 +1404,12 @@ function debugDial(context, settings) {
   if (FACES[d.face] === "weather") weather = ` weather=${weatherPeek(settings)}`;
   const game = games.get(folderOf(settings));
   const state = !game ? "not-read" : game.live ? "live" : game.file ? "not-live" : "no-log";
-  return `face=${FACES[d.face]} value=${d.value} pick=${d.pick} view=${d.view.mode}/${d.view.hour} overlay=${d.overlay && d.overlay.until > Date.now() ? "yes" : "no"} log=${state}${weather}`;
+  let messages = "";
+  if (messagesOn(settings)) {
+    const id = resolve(settings);
+    messages = ` mode=${d.mode} index=${d.index} messages=${dialNotes(id ? phone(id) : null, settings).length} phone=${id ? "found" : "none"}`;
+  }
+  return `face=${FACES[d.face]} value=${d.value} pick=${d.pick} view=${d.view.mode}/${d.view.hour} overlay=${d.overlay && d.overlay.until > Date.now() ? "yes" : "no"} log=${state}${weather}${messages}`;
 }
 
 /** The weather face's situation, without starting a search or a download. */
@@ -1203,7 +1578,9 @@ ws.onmessage = ({ data }) => {
         if (DEBUG && dials.has(m.context)) debug(`dial ${m.context}: willAppear forgets its state (was: ${debugDial(m.context, m.settings)})`);
         dials.delete(m.context); // settings changed: start from its face
       }
+      watchPhones();
       render(m.context);
+      sayPhoneProblems(); // a dial that came while KDE Connect or the phone is missing
       lookAgain();
       break;
     case "willDisappear":
@@ -1211,11 +1588,13 @@ ws.onmessage = ({ data }) => {
       down.delete(m.context);
       shown.delete(m.context);
       dialShown.delete(m.context);
+      watchPhones();
       lookAgain();
       break;
     case "keyDown": {
       const control = { action: m.action, settings: m.settings ?? {} };
       controls.set(m.context, control);
+      watchPhones();
       down.add(m.context);
       pressed(m.context, control);
       break;
@@ -1230,12 +1609,14 @@ ws.onmessage = ({ data }) => {
       debug(`${m.context}: keyUp without keyDown: taken as the press`);
       const control = { action: m.action, settings: m.settings ?? {} };
       controls.set(m.context, control);
+      watchPhones();
       pressed(m.context, control);
       break;
     }
     case "dialRotate": {
       const control = { action: m.action, settings: m.settings ?? {} };
       controls.set(m.context, control);
+      watchPhones();
       if (m.action === "dial") dialTurn(m.context, control, m.ticks);
       break;
     }

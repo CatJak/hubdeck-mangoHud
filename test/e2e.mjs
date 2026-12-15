@@ -1062,7 +1062,11 @@ try {
   });
   await step("a moving picture stands still while it is zoomed, then moves on where it was put", async () => {
     settle("pic/dial", { picture: join(scratch, "moves.gif"), motion: "yes", adjust: "zoom" });
-    await until(() => shownOf("pic/dial") > 0, "the GIF to move again", 3000);
+    // what the dial showed before the change does not count: the GIF is read again first, and a
+    // turn before it is there is answered with "No picture to adjust"
+    await until(() => !appearing["pic/dial"], "the dial to take its new settings", 3000);
+    delete images["pic/dial"];
+    await until(() => shownOf("pic/dial") > 0, "the GIF to move again", 5000);
     turn("pic/dial", 4);
     await shows("pic/dial", "zoomed", "Zoom 120%");
     // 320 x 240 at 120 %, not darkened, and the first picture
@@ -1301,6 +1305,15 @@ try {
     await sleep(1200);
     appear("keys.0", "stat", { value: "fps", folder: logs });
     await title("keys.0", "200 FPS", "back on screen");
+  });
+  await step("with phone notifications off, as they are unless turned on, nothing was asked of KDE Connect", () => {
+    // busctl ran only to play or pause the media player; a watch on the bus would be here too,
+    // as setpriv runs this busctl
+    const calls = readFileSync(busctlLog, "utf8").trim().split("\n");
+    assert.deepEqual(calls.filter((c) => !/ org\.freedesktop\.DBus ListNames$| PlaybackStatus$| PlayPause$/.test(c)), [], "busctl ran for nothing else");
+    assert.ok(!calls.some((c) => /kdeconnect|monitor/.test(c)), "no call to KDE Connect, no watch on the bus");
+    assert.deepEqual(programsOf(plugin.pid).filter(([, name]) => name === "busctl" || name === "setpriv"), [], "no busctl runs");
+    assert.ok(!logs_.some((l) => /KDE Connect|phone/i.test(l)), "nothing said of KDE Connect or a phone");
   });
   await step("nothing was sent twice in a row, and every picture is well-formed", () => {
     assert.deepEqual(faults, []);

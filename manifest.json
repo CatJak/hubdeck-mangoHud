@@ -1,7 +1,7 @@
 {
   "id": "io.github.catjak.mangohud",
   "name": "MangoHud",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "command": "node plugin.js",
   "permissions": [
     "files",
@@ -77,7 +77,7 @@
     {
       "id": "dial",
       "name": "Game dial",
-      "description": "For the dial. Shows the game MangoHud is logging: its FPS, frame time, CPU power or GPU power, with a ring and the game's name. Turn to go through them, press to start or stop MangoHud's logging. It can show the clock or the weather instead; the weather works like HubDeck's own: a moving sky, turning goes through the next hours, a press shows today, tomorrow and three days.",
+      "description": "For the dial. Shows the game MangoHud is logging: its FPS, frame time, CPU power or GPU power, with a ring and the game's name. Turn to go through them, press to start or stop MangoHud's logging. It can show the clock or the weather instead; the weather works like HubDeck's own: a moving sky, turning goes through the next hours, a press shows today, tomorrow and three days. It can also show your phone's notifications as they come, if you turn that on: that needs KDE Connect installed on this computer and paired with the phone.",
       "icon": "circle-dot",
       "inputs": [
         "press",
@@ -209,6 +209,10 @@
             [
               "faces",
               "Switch faces"
+            ],
+            [
+              "messages",
+              "Go through messages"
             ],
             [
               "scroll",
@@ -631,6 +635,43 @@
             ]
           ],
           "help": "Still pictures are sent to HubDeck far less often."
+        },
+        {
+          "key": "messages",
+          "label": "Phone notifications (optional: needs KDE Connect installed and paired)",
+          "type": "select",
+          "default": "off",
+          "options": [
+            [
+              "off",
+              "Off"
+            ],
+            [
+              "on",
+              "A new message takes the dial"
+            ]
+          ],
+          "help": "Off unless you turn it on. On: a new notification from your phone takes the dial for a while; turn to go through them, press to dismiss the one shown (on the phone too). While messages wait, the faces show how many, and a press shows them first. Needs KDE Connect on this computer, paired and connected with the phone, and the KDE Connect app on the phone allowed to read its notifications. Off, the plugin does nothing with KDE Connect at all."
+        },
+        {
+          "key": "phone",
+          "label": "Phone notifications: phone (blank: the first connected one)",
+          "type": "text",
+          "default": ""
+        },
+        {
+          "key": "apps",
+          "label": "Phone notifications: from these apps (comma-separated, blank: all)",
+          "type": "text",
+          "default": ""
+        },
+        {
+          "key": "popup",
+          "label": "Phone notifications: back to the face after (seconds)",
+          "type": "number",
+          "default": 10,
+          "min": 3,
+          "max": 120
         }
       ]
     }

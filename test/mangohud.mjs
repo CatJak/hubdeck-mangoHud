@@ -371,6 +371,52 @@ try {
     console.log(`  ${checked} faces checked`);
   });
 
+  // ---- the phone's messages on the dial ----
+  await step("with the phone's messages waiting the game face shows how many; with none it is as it was", () => {
+    draw.look({});
+    const s = { live: true, program: "Cyberpunk2077", text: "144", label: "FPS", fill: 0.5 };
+    assert.equal(draw.stat(s, { index: 0, count: 4, waiting: 0 }), draw.stat(s, { index: 0, count: 4 }), "no badge, nothing moved");
+    assert.equal(draw.stat({ live: false }, { waiting: 0 }), draw.stat({ live: false }));
+    assert.equal(draw.notice("Logging on", "", null, { waiting: 0 }), draw.notice("Logging on"));
+    const waiting = texts(svgOf(draw.stat(s, { index: 0, count: 4, waiting: 3 })));
+    assert.deepEqual(waiting.map((t) => t.text), ["3 new", "Cyberpunk2077", "144", "FPS"]);
+    assert.equal(waiting.find((t) => t.text === "Cyberpunk2077").y, 66, "the game's name moves down, under the badge");
+    assert.deepEqual(texts(svgOf(draw.stat({ live: false }, { waiting: 2 }))).map((t) => t.text), ["2 new", "No game logging"]);
+  });
+  await step("a message, short or long, fits the round screen in every font, and so do the badge and the notes about the phone", () => {
+    const long = "A message that goes on and on, much longer than the dial can show, with words like Donaudampfschifffahrtsgesellschaftskapitän in it, and then some more of it.";
+    const notes = [
+      { appName: "Messages", title: "Mum", text: "Dinner on Sunday?", at: Date.now() },
+      { appName: "A Messaging App With A Very Long Name", title: "Someone with a very long name indeed, and more", text: long, at: Date.now() - 3 * 3_600_000 },
+      { appName: "微信", title: "原神原神原神原神原神原神原神原神", text: "原神".repeat(60), at: null },
+      { appName: "", title: "", text: "", at: null },
+    ];
+    let checked = 0;
+    for (const font of Object.keys(draw.FAMILIES)) {
+      draw.look({ font });
+      for (const note of notes) {
+        for (const [index, count] of [[0, 1], [1, 2], [7, 23]]) {
+          const doc = svgOf(draw.message(note, index, count, { left: 0.5 }));
+          assert.equal(notWellFormed(doc), null);
+          assert.deepEqual(overflowing(doc), [], `${font}: ${note.title} ${index + 1} of ${count}`);
+          checked++;
+        }
+      }
+      for (const n of [1, 23, 999]) {
+        const doc = svgOf(draw.stat({ live: true, program: "TheElderScrollsVOblivionRemastered-Win64-Shipping", text: "100000", label: "W · GPU power", fill: 0.5 }, { index: 1, count: 4, waiting: n }));
+        assert.equal(notWellFormed(doc), null);
+        // the badge sits over the ring, as on the KDE Connect plugin's faces; all else inside it
+        assert.deepEqual(overflowing(doc, { inside: 99 }).filter((why) => !why.startsWith(`"${n} new"`)), [], `${font}: ${n} waiting`);
+        assert.deepEqual(overflowing(doc), [], `${font}: ${n} waiting, on the screen`);
+        assert.deepEqual(overflowing(svgOf(draw.stat({ live: false }, { waiting: n }))), [], `${font}: no game, ${n} waiting`);
+        checked += 2;
+      }
+      for (const s of ["KDE Connect not found", "No phone connected", "The phone keeps this one", "No messages"]) assert.deepEqual(overflowing(svgOf(draw.notice(s))), [], `${font}: ${s}`);
+    }
+    draw.look({});
+    console.log(`  ${checked} pictures checked`);
+  });
+
   console.log(`\nall ${passed} passed`);
 } catch (e) {
   console.error(`\nnot ok - after ${passed} passed: ${e.stack}`);

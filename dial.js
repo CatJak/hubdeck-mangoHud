@@ -463,12 +463,13 @@ function status(s, { waiting = 0 } = {}) {
  * text (the number, e.g. "144"), label (what it is, e.g. "FPS"), fill (0..1, how full the ring
  * is) }. `index` of `count`: which of the values turning goes through is shown, as dots. With no
  * game logging it says so, over the background picture as the phone face says "Not connected":
- * the face keeps its picture when a game starts or stops.
+ * the face keeps its picture when a game starts or stops. `waiting`: the phone's messages
+ * waiting, as a badge at the top, as on the phone face.
  */
-function stat(s, { index = 0, count = 1 } = {}) {
-  if (!s?.live) return notice("No game logging", "", backdrop());
-  let body = ring(Number.isFinite(s.fill) ? s.fill : 0);
-  body += line(72, 15, quiet(), s.program, { min: 12, margin: 34 });
+function stat(s, { index = 0, count = 1, waiting = 0 } = {}) {
+  if (!s?.live) return notice("No game logging", "", backdrop(), { waiting });
+  let body = ring(Number.isFinite(s.fill) ? s.fill : 0) + badge(waiting);
+  body += line(waiting ? 66 : 72, 15, quiet(), s.program, { min: 12, margin: 34 });
   body += line(142, 56, FG, clean(s.text) || "–", { min: 28, margin: 30 });
   body += line(168, 16, quiet(), s.label, { min: 12, margin: 32 });
   body += position(index, count, 194);
@@ -540,13 +541,14 @@ function value(v, caption, { muted = false } = {}) {
 
 /**
  * A short message in the middle, e.g. "No messages"; `title` over it in bigger letters. `behind`:
- * the background picture, as svg() takes it.
+ * the background picture, as svg() takes it. `waiting`: the badge of messages waiting, for a face
+ * that is a notice ("No game logging").
  */
-function notice(s, title = "", behind = null) {
-  if (title) return svg(line(108, 17, MUTED, title) + line(142, 26, FG, s, { min: 16, margin: 16 }), undefined, behind);
+function notice(s, title = "", behind = null, { waiting = 0 } = {}) {
+  if (title) return svg(badge(waiting) + line(108, 17, MUTED, title) + line(142, 26, FG, s, { min: 16, margin: 16 }), undefined, behind);
   const rows = wrap(s, C - 18, 19, 3, 25, 22); // about where it will be, to count the lines
   const y = C + 7 - ((rows.length - 1) * 25) / 2;
-  return svg(paragraph(s, y, 19, FG, 3, 25, 22), undefined, behind);
+  return svg(badge(waiting) + paragraph(s, y, 19, FG, 3, 25, 22), undefined, behind);
 }
 
 module.exports = { use, look, FAMILIES, COLORS, INTENSITIES, BACKGROUNDS, DARKEN, frame, framing, clock, scene, weatherNote, places, status, stat, message, call, value, notice, skyWord, age, clean, cut, room };
